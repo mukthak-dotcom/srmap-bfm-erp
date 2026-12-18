@@ -1,3 +1,9 @@
+## Live portal (shared data)
+
+**https://mukthak-dotcom.github.io/srmap-bfm-erp/** opens the shared ERP, which runs on Google Apps Script under the SRM AP Google account and stores all users, BFMs and payments in one Google Sheet ("SRM AP Payment Process ERP"). Only @srmap.edu.in Google accounts can open it.
+
+`demo.html` is the old browser-only demo (data stays in each person's browser). Use it for training only — users created there cannot sign in on other computers.
+
 # SRM AP Payment Process ERP — BFM Portal
 
 Bill Forwarding Memo (BFM) workflow for **SRM University AP**: Office of the CFAO and Directorate of Procurement.
