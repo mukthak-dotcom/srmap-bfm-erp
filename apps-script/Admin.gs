@@ -9,13 +9,37 @@
 const SHEET_ATTR = 'Attribute_Config';
 const SHEET_DD_LISTS = 'Dropdown_Lists';
 const SHEET_DD_ITEMS = 'Dropdown_Items';
-const CONFIG_CACHE_KEY = 'CFG_BUNDLE_V1';
+const CONFIG_CACHE_KEY = 'CFG_BUNDLE_V2';
 
 const ATTR_HEADERS = [
   'Attr ID', 'Module', 'Sub-Module', 'Section', 'Section Key', 'Field Key', 'Label', 'Type',
   'Placeholder', 'Help Text', 'Required', 'Visible', 'Position', 'Dropdown List',
-  'System', 'Core', 'Status', 'Updated At', 'Updated By', 'Parent Attribute', 'Show When'
+  'System', 'Core', 'Status', 'Updated At', 'Updated By', 'Parent Attribute', 'Show When',
+  'In BFM Register', 'Allow Import', 'Allow Export'
 ];
+
+/** Sections whose attributes can be shown as BFM Register columns. */
+const REGISTER_SECTIONS = ['PUR_MEMO_HEADER', 'PUR_LINE_ITEMS', 'PROC_UPDATE', 'PAY_HEADER'];
+/** Shown in the BFM Register until the admin changes the mapping. */
+const DEFAULT_REGISTER_ATTRS = ['PUR_MEMO_HEADER.bfmDate', 'PUR_MEMO_HEADER.school', 'PUR_MEMO_HEADER.indentingDept',
+  'PUR_MEMO_HEADER.supplierName', 'PUR_LINE_ITEMS.netPayable', 'PROC_UPDATE.procStatus', 'PAY_HEADER.paymentStatus'];
+/** Calculated BFM Register columns (not attributes). */
+const REGISTER_COMPUTED = [
+  { key: 'invoiceCount', label: 'Invoices' }, { key: 'paid', label: 'Amount Paid' },
+  { key: 'balance', label: 'Balance Due' }, { key: 'paymentCount', label: 'Payments (UTR count)' }
+];
+const REGISTER_COMPUTED_DEFAULT = ['invoiceCount', 'paid'];
+const REGISTER_PROP = 'BFM_REGISTER_COMPUTED';
+
+function registerComputedEnabled_() {
+  const raw = PropertiesService.getScriptProperties().getProperty(REGISTER_PROP);
+  if (!raw) return REGISTER_COMPUTED_DEFAULT.slice();
+  try { return JSON.parse(raw).filter(k => REGISTER_COMPUTED.some(c => c.key === k)); } catch (e) { return REGISTER_COMPUTED_DEFAULT.slice(); }
+}
+/** Required and core attributes must stay importable, otherwise imports could never succeed. */
+function importLocked_(a) {
+  return a.core === 'Y' || (a.required === 'Y' && !a.parentKey);
+}
 const DD_LIST_HEADERS = ['List ID', 'List Name', 'Description', 'Status', 'Updated At', 'Updated By', 'Parent List'];
 const DD_ITEM_HEADERS = ['Item ID', 'List ID', 'Value', 'Position', 'Status', 'Updated At', 'Updated By', 'Parent Item'];
 
@@ -216,7 +240,8 @@ function attrToRow_(a) {
     a.id, a.module, a.subModule, a.section, a.sectionKey, a.fieldKey, safeText_(a.label), a.type,
     safeText_(a.placeholder), safeText_(a.helpText), a.required, a.visible, a.position, a.listId || '',
     a.system, a.core, a.status, a.updatedAt || new Date(), a.updatedBy || '',
-    a.parentKey || '', safeText_(a.showWhen)
+    a.parentKey || '', safeText_(a.showWhen),
+    a.inRegister || '', a.allowImport || 'Y', a.allowExport || 'Y'
   ];
 }
 
@@ -246,8 +271,17 @@ function readAttributeRows_(sh) {
     updatedAt: fmtDateTime_(r[17]),
     updatedBy: String(r[18] || ''),
     parentKey: String(r[19] || '').trim(),
-    showWhen: String(r[20] || '').trim()
-  })).filter(a => a.id && a.fieldKey);
+    showWhen: String(r[20] || '').trim(),
+    inRegister: String(r[21] || '').trim(),
+    allowImport: String(r[22] || 'Y').trim() === 'N' ? 'N' : 'Y',
+    allowExport: String(r[23] || 'Y').trim() === 'N' ? 'N' : 'Y'
+  })).filter(a => a.id && a.fieldKey).map(a => {
+    // blank = default mapping; only BFM-related sections can be register columns
+    if (REGISTER_SECTIONS.indexOf(a.sectionKey) === -1) a.inRegister = 'N';
+    else if (a.inRegister !== 'Y' && a.inRegister !== 'N') a.inRegister = DEFAULT_REGISTER_ATTRS.indexOf(a.id) !== -1 ? 'Y' : 'N';
+    if (importLocked_(a)) a.allowImport = 'Y';
+    return a;
+  });
 }
 
 function readDropdownLists_(includeDeleted) {
@@ -311,7 +345,8 @@ function getConfigBundle_() {
   const attributes = readAttributeRows_().filter(a => a.status === 'Active')
     .sort((a, b) => a.position - b.position)
     .map(a => { const c = Object.assign({}, a); delete c.row; return c; });
-  const bundle = { attributes: attributes, lists: lists };
+  const bundle = { attributes: attributes, lists: lists,
+    register: { computed: REGISTER_COMPUTED, enabled: registerComputedEnabled_(), sections: REGISTER_SECTIONS } };
   try { cache.put(CONFIG_CACHE_KEY, JSON.stringify(bundle), 300); } catch (e) { /* too large to cache */ }
   return bundle;
 }
@@ -472,6 +507,14 @@ function saveAttribute(token, data) {
       };
     }
 
+    // BFM Register / import / export options
+    if ('inRegister' in data) attr.inRegister = REGISTER_SECTIONS.indexOf(attr.sectionKey) !== -1 && data.inRegister ? 'Y' : 'N';
+    else if (!attr.inRegister) attr.inRegister = 'N';
+    if ('allowImport' in data) attr.allowImport = data.allowImport === false ? 'N' : 'Y';
+    if ('allowExport' in data) attr.allowExport = data.allowExport === false ? 'N' : 'Y';
+    if (!attr.allowImport) attr.allowImport = 'Y';
+    if (!attr.allowExport) attr.allowExport = 'Y';
+
     // Dropdown list binding
     if (FIXED_LIST_ATTRS[attr.fieldKey] && attr.system === 'Y') {
       attr.listId = FIXED_LIST_ATTRS[attr.fieldKey];
@@ -510,6 +553,45 @@ function saveAttribute(token, data) {
     }
     audit_(user.email, action, attr.id, attr.label + ' [' + attr.type + ']' + (attr.parentKey ? ' under ' + attr.parentKey : ''));
     return { success: true, attributes: getActiveAttributes_() };
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+/**
+ * BFM Register mapping and import / export options for many attributes at once.
+ * data = { attrs: [{ id, inRegister, allowImport, allowExport }], computed: ['invoiceCount', ...] }
+ */
+function saveRegisterMapping(token, data) {
+  const user = requirePermission_(token, 'ADMIN_ATTRIBUTES');
+  data = data || {};
+  const lock = LockService.getScriptLock();
+  lock.waitLock(30000);
+  try {
+    ensureSheetsInitialized_();
+    const sh = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEET_ATTR);
+    const all = readAttributeRows_(sh);
+    let changed = 0;
+    (Array.isArray(data.attrs) ? data.attrs : []).forEach(x => {
+      const a = all.find(y => y.id === x.id && y.status === 'Active');
+      if (!a) return;
+      const before = [a.inRegister, a.allowImport, a.allowExport].join();
+      if ('inRegister' in x) a.inRegister = REGISTER_SECTIONS.indexOf(a.sectionKey) !== -1 && x.inRegister ? 'Y' : 'N';
+      if ('allowImport' in x) a.allowImport = importLocked_(a) || x.allowImport !== false ? 'Y' : 'N';
+      if ('allowExport' in x) a.allowExport = x.allowExport === false ? 'N' : 'Y';
+      if ([a.inRegister, a.allowImport, a.allowExport].join() === before) return;
+      a.updatedAt = new Date(); a.updatedBy = user.email;
+      writeAttr_(sh, a);
+      changed++;
+    });
+    if (Array.isArray(data.computed)) {
+      const keys = data.computed.filter(k => REGISTER_COMPUTED.some(c => c.key === k));
+      PropertiesService.getScriptProperties().setProperty(REGISTER_PROP, JSON.stringify(keys));
+    }
+    invalidateConfigCache_();
+    audit_(user.email, 'REGISTER_MAPPING_UPDATED', 'BFM Register', changed + ' attribute(s) changed' +
+      (Array.isArray(data.computed) ? '; calculated columns: ' + data.computed.join(', ') : ''));
+    return { success: true, changed: changed, bundle: getConfigBundle_() };
   } finally {
     lock.releaseLock();
   }
@@ -862,7 +944,7 @@ function exportMasterConfig(token) {
     sheets[def.name] = last > 1 ? sh.getRange(2, 1, last - 1, width).getValues().map(r => r.map(v => v instanceof Date ? v.toISOString() : v)) : [];
   });
   audit_(user.email, 'CONFIG_EXPORTED', '', Object.keys(sheets).map(k => k + ': ' + sheets[k].length).join(', '));
-  return { app: 'SRM AP Payment Process ERP', kind: 'master-configuration', version: 1, exportedAt: new Date().toISOString(), exportedBy: user.email, sheets: sheets };
+  return { app: 'SRM AP Payment Process ERP', kind: 'master-configuration', version: 1, exportedAt: new Date().toISOString(), exportedBy: user.email, sheets: sheets, registerComputed: registerComputedEnabled_() };
 }
 
 function importMasterConfig(token, data) {
@@ -886,6 +968,10 @@ function importMasterConfig(token, data) {
       if (clean.length) sh.getRange(2, 1, clean.length, width).setValues(clean);
       counts.push(def.name + ': ' + clean.length);
     });
+    if (Array.isArray(data.registerComputed)) {
+      PropertiesService.getScriptProperties().setProperty(REGISTER_PROP,
+        JSON.stringify(data.registerComputed.filter(k => REGISTER_COMPUTED.some(c => c.key === k))));
+    }
     invalidateConfigCache_();
     ensureSheetsInitialized_(true); // re-adds anything missing, keeps the Super Admin role complete, creates custom columns
     audit_(user.email, 'CONFIG_IMPORTED', data.exportedBy || '', counts.join(', '));

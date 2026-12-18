@@ -2,6 +2,12 @@
 
 **https://mukthak-dotcom.github.io/srmap-bfm-erp/** opens the shared ERP, which runs on Google Apps Script under the SRM AP Google account and stores all users, BFMs and payments in one Google Sheet ("SRM AP Payment Process ERP"). Only @srmap.edu.in Google accounts can open it.
 
+## BFM Register columns & Import / Export options
+
+- **Master Configuration ▸ BFM Register & Import / Export**: tick which attributes appear as BFM Register columns (memo header, invoice line items, bill processing and payment attributes, plus calculated columns: Invoices, Amount Paid, Balance Due, Payments count), and which attributes are included in **Import** templates and **Export** files (Excel / PDF / PPT). Mandatory and workflow attributes always stay importable.
+- The same three options are in the **New / Edit Attribute** window, for new and existing attributes.
+- In **Purchase ▸ BFM Register**, each user can show or hide the mapped columns with **☰ Columns** (remembered per user on that computer).
+
 `demo.html` is the old browser-only demo (data stays in each person's browser). Use it for training only — users created there cannot sign in on other computers.
 
 # SRM AP Payment Process ERP — BFM Portal

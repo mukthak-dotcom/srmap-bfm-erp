@@ -144,7 +144,7 @@ const SHEET_TRACKER = 'Master_Tracker';
 const SHEET_PAYMENT_LOG = 'Payment_Log';
 const FINANCE_NOTIFY_EMAIL = ''; // Optional: e.g. 'finance@srmap.edu.in'
 const PROTECTED_SHEET_ALLOWED_EDITORS = []; // Optional: e.g. ['admin@srmap.edu.in']
-const INIT_CACHE_KEY = 'INIT_OK_V5';
+const INIT_CACHE_KEY = 'INIT_OK_V6';
 const SHEET_DELETED = 'Deleted_Bills';
 const DELETED_HEADERS = ['Deleted At', 'Deleted By', 'Reason', 'BFM No', 'Invoice No', 'Net Payable', 'Row Data (JSON)'];
 const CUSTOM_COL_START = 31; // Custom attribute columns start after AD (30)
@@ -206,6 +206,7 @@ function getInitialConfig(token) {
     sections: ATTR_SECTIONS,
     attributes: bundle.attributes,
     lists: bundle.lists,
+    register: bundle.register,
     lockedOptionKeys: LOCKED_OPTION_KEYS
   };
 }
@@ -993,6 +994,14 @@ function importModuleData(token, module, rows) {
   rows = (Array.isArray(rows) ? rows : []).filter(r => r && typeof r === 'object');
   if (!rows.length) throw new Error('The file has no data rows.');
   if (rows.length > IMPORT_MAX_ROWS) throw new Error('Import up to ' + IMPORT_MAX_ROWS + ' rows at a time.');
+
+  // Attributes whose import is switched off in Master Configuration are ignored.
+  const impSections = { purchase: ['PUR_MEMO_HEADER', 'PUR_LINE_ITEMS'], processing: ['PROC_UPDATE'], payment: ['PAY_TRANCHES', 'PAY_HEADER'] }[module];
+  const blocked = getActiveAttributes_().filter(a => impSections.indexOf(a.sectionKey) !== -1 && a.allowImport === 'N');
+  rows.forEach(r => blocked.forEach(a => {
+    if (a.system === 'Y') delete r[a.fieldKey];
+    else if (r.custom) delete r.custom[a.fieldKey];
+  }));
 
   const results = [];
   const tracker = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEET_TRACKER);
@@ -2492,13 +2501,37 @@ function setupSuperAdmin() {
 const SHEET_ATTR = 'Attribute_Config';
 const SHEET_DD_LISTS = 'Dropdown_Lists';
 const SHEET_DD_ITEMS = 'Dropdown_Items';
-const CONFIG_CACHE_KEY = 'CFG_BUNDLE_V1';
+const CONFIG_CACHE_KEY = 'CFG_BUNDLE_V2';
 
 const ATTR_HEADERS = [
   'Attr ID', 'Module', 'Sub-Module', 'Section', 'Section Key', 'Field Key', 'Label', 'Type',
   'Placeholder', 'Help Text', 'Required', 'Visible', 'Position', 'Dropdown List',
-  'System', 'Core', 'Status', 'Updated At', 'Updated By', 'Parent Attribute', 'Show When'
+  'System', 'Core', 'Status', 'Updated At', 'Updated By', 'Parent Attribute', 'Show When',
+  'In BFM Register', 'Allow Import', 'Allow Export'
 ];
+
+/** Sections whose attributes can be shown as BFM Register columns. */
+const REGISTER_SECTIONS = ['PUR_MEMO_HEADER', 'PUR_LINE_ITEMS', 'PROC_UPDATE', 'PAY_HEADER'];
+/** Shown in the BFM Register until the admin changes the mapping. */
+const DEFAULT_REGISTER_ATTRS = ['PUR_MEMO_HEADER.bfmDate', 'PUR_MEMO_HEADER.school', 'PUR_MEMO_HEADER.indentingDept',
+  'PUR_MEMO_HEADER.supplierName', 'PUR_LINE_ITEMS.netPayable', 'PROC_UPDATE.procStatus', 'PAY_HEADER.paymentStatus'];
+/** Calculated BFM Register columns (not attributes). */
+const REGISTER_COMPUTED = [
+  { key: 'invoiceCount', label: 'Invoices' }, { key: 'paid', label: 'Amount Paid' },
+  { key: 'balance', label: 'Balance Due' }, { key: 'paymentCount', label: 'Payments (UTR count)' }
+];
+const REGISTER_COMPUTED_DEFAULT = ['invoiceCount', 'paid'];
+const REGISTER_PROP = 'BFM_REGISTER_COMPUTED';
+
+function registerComputedEnabled_() {
+  const raw = PropertiesService.getScriptProperties().getProperty(REGISTER_PROP);
+  if (!raw) return REGISTER_COMPUTED_DEFAULT.slice();
+  try { return JSON.parse(raw).filter(k => REGISTER_COMPUTED.some(c => c.key === k)); } catch (e) { return REGISTER_COMPUTED_DEFAULT.slice(); }
+}
+/** Required and core attributes must stay importable, otherwise imports could never succeed. */
+function importLocked_(a) {
+  return a.core === 'Y' || (a.required === 'Y' && !a.parentKey);
+}
 const DD_LIST_HEADERS = ['List ID', 'List Name', 'Description', 'Status', 'Updated At', 'Updated By', 'Parent List'];
 const DD_ITEM_HEADERS = ['Item ID', 'List ID', 'Value', 'Position', 'Status', 'Updated At', 'Updated By', 'Parent Item'];
 
@@ -2699,7 +2732,8 @@ function attrToRow_(a) {
     a.id, a.module, a.subModule, a.section, a.sectionKey, a.fieldKey, safeText_(a.label), a.type,
     safeText_(a.placeholder), safeText_(a.helpText), a.required, a.visible, a.position, a.listId || '',
     a.system, a.core, a.status, a.updatedAt || new Date(), a.updatedBy || '',
-    a.parentKey || '', safeText_(a.showWhen)
+    a.parentKey || '', safeText_(a.showWhen),
+    a.inRegister || '', a.allowImport || 'Y', a.allowExport || 'Y'
   ];
 }
 
@@ -2729,8 +2763,17 @@ function readAttributeRows_(sh) {
     updatedAt: fmtDateTime_(r[17]),
     updatedBy: String(r[18] || ''),
     parentKey: String(r[19] || '').trim(),
-    showWhen: String(r[20] || '').trim()
-  })).filter(a => a.id && a.fieldKey);
+    showWhen: String(r[20] || '').trim(),
+    inRegister: String(r[21] || '').trim(),
+    allowImport: String(r[22] || 'Y').trim() === 'N' ? 'N' : 'Y',
+    allowExport: String(r[23] || 'Y').trim() === 'N' ? 'N' : 'Y'
+  })).filter(a => a.id && a.fieldKey).map(a => {
+    // blank = default mapping; only BFM-related sections can be register columns
+    if (REGISTER_SECTIONS.indexOf(a.sectionKey) === -1) a.inRegister = 'N';
+    else if (a.inRegister !== 'Y' && a.inRegister !== 'N') a.inRegister = DEFAULT_REGISTER_ATTRS.indexOf(a.id) !== -1 ? 'Y' : 'N';
+    if (importLocked_(a)) a.allowImport = 'Y';
+    return a;
+  });
 }
 
 function readDropdownLists_(includeDeleted) {
@@ -2794,7 +2837,8 @@ function getConfigBundle_() {
   const attributes = readAttributeRows_().filter(a => a.status === 'Active')
     .sort((a, b) => a.position - b.position)
     .map(a => { const c = Object.assign({}, a); delete c.row; return c; });
-  const bundle = { attributes: attributes, lists: lists };
+  const bundle = { attributes: attributes, lists: lists,
+    register: { computed: REGISTER_COMPUTED, enabled: registerComputedEnabled_(), sections: REGISTER_SECTIONS } };
   try { cache.put(CONFIG_CACHE_KEY, JSON.stringify(bundle), 300); } catch (e) { /* too large to cache */ }
   return bundle;
 }
@@ -2955,6 +2999,14 @@ function saveAttribute(token, data) {
       };
     }
 
+    // BFM Register / import / export options
+    if ('inRegister' in data) attr.inRegister = REGISTER_SECTIONS.indexOf(attr.sectionKey) !== -1 && data.inRegister ? 'Y' : 'N';
+    else if (!attr.inRegister) attr.inRegister = 'N';
+    if ('allowImport' in data) attr.allowImport = data.allowImport === false ? 'N' : 'Y';
+    if ('allowExport' in data) attr.allowExport = data.allowExport === false ? 'N' : 'Y';
+    if (!attr.allowImport) attr.allowImport = 'Y';
+    if (!attr.allowExport) attr.allowExport = 'Y';
+
     // Dropdown list binding
     if (FIXED_LIST_ATTRS[attr.fieldKey] && attr.system === 'Y') {
       attr.listId = FIXED_LIST_ATTRS[attr.fieldKey];
@@ -2993,6 +3045,45 @@ function saveAttribute(token, data) {
     }
     audit_(user.email, action, attr.id, attr.label + ' [' + attr.type + ']' + (attr.parentKey ? ' under ' + attr.parentKey : ''));
     return { success: true, attributes: getActiveAttributes_() };
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+/**
+ * BFM Register mapping and import / export options for many attributes at once.
+ * data = { attrs: [{ id, inRegister, allowImport, allowExport }], computed: ['invoiceCount', ...] }
+ */
+function saveRegisterMapping(token, data) {
+  const user = requirePermission_(token, 'ADMIN_ATTRIBUTES');
+  data = data || {};
+  const lock = LockService.getScriptLock();
+  lock.waitLock(30000);
+  try {
+    ensureSheetsInitialized_();
+    const sh = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEET_ATTR);
+    const all = readAttributeRows_(sh);
+    let changed = 0;
+    (Array.isArray(data.attrs) ? data.attrs : []).forEach(x => {
+      const a = all.find(y => y.id === x.id && y.status === 'Active');
+      if (!a) return;
+      const before = [a.inRegister, a.allowImport, a.allowExport].join();
+      if ('inRegister' in x) a.inRegister = REGISTER_SECTIONS.indexOf(a.sectionKey) !== -1 && x.inRegister ? 'Y' : 'N';
+      if ('allowImport' in x) a.allowImport = importLocked_(a) || x.allowImport !== false ? 'Y' : 'N';
+      if ('allowExport' in x) a.allowExport = x.allowExport === false ? 'N' : 'Y';
+      if ([a.inRegister, a.allowImport, a.allowExport].join() === before) return;
+      a.updatedAt = new Date(); a.updatedBy = user.email;
+      writeAttr_(sh, a);
+      changed++;
+    });
+    if (Array.isArray(data.computed)) {
+      const keys = data.computed.filter(k => REGISTER_COMPUTED.some(c => c.key === k));
+      PropertiesService.getScriptProperties().setProperty(REGISTER_PROP, JSON.stringify(keys));
+    }
+    invalidateConfigCache_();
+    audit_(user.email, 'REGISTER_MAPPING_UPDATED', 'BFM Register', changed + ' attribute(s) changed' +
+      (Array.isArray(data.computed) ? '; calculated columns: ' + data.computed.join(', ') : ''));
+    return { success: true, changed: changed, bundle: getConfigBundle_() };
   } finally {
     lock.releaseLock();
   }
@@ -3345,7 +3436,7 @@ function exportMasterConfig(token) {
     sheets[def.name] = last > 1 ? sh.getRange(2, 1, last - 1, width).getValues().map(r => r.map(v => v instanceof Date ? v.toISOString() : v)) : [];
   });
   audit_(user.email, 'CONFIG_EXPORTED', '', Object.keys(sheets).map(k => k + ': ' + sheets[k].length).join(', '));
-  return { app: 'SRM AP Payment Process ERP', kind: 'master-configuration', version: 1, exportedAt: new Date().toISOString(), exportedBy: user.email, sheets: sheets };
+  return { app: 'SRM AP Payment Process ERP', kind: 'master-configuration', version: 1, exportedAt: new Date().toISOString(), exportedBy: user.email, sheets: sheets, registerComputed: registerComputedEnabled_() };
 }
 
 function importMasterConfig(token, data) {
@@ -3369,6 +3460,10 @@ function importMasterConfig(token, data) {
       if (clean.length) sh.getRange(2, 1, clean.length, width).setValues(clean);
       counts.push(def.name + ': ' + clean.length);
     });
+    if (Array.isArray(data.registerComputed)) {
+      PropertiesService.getScriptProperties().setProperty(REGISTER_PROP,
+        JSON.stringify(data.registerComputed.filter(k => REGISTER_COMPUTED.some(c => c.key === k))));
+    }
     invalidateConfigCache_();
     ensureSheetsInitialized_(true); // re-adds anything missing, keeps the Super Admin role complete, creates custom columns
     audit_(user.email, 'CONFIG_IMPORTED', data.exportedBy || '', counts.join(', '));
@@ -3379,7 +3474,7 @@ function importMasterConfig(token, data) {
 }
 
 
-  const __API = {getInitialConfig, syncSheetHeadersNow, uploadAttachment, submitMemo, searchBillsForWorkflow, updatePurchaseBill, updateBillProcessing, updatePaymentAndUtr, importModuleData, getDashboardData, deleteBillRow, deleteBfm, updateBfm, saveBfmPayment, deleteBfmPayment, getAuditLog, login, getSession, logout, changePassword, requestPasswordReset, resetPasswordWithOtp, listUsers, saveUser, setUserStatus, adminResetPassword, unlockUser, forceLogoutUser, listRoles, saveRole, deleteRole, getAttributeAdminData, saveAttribute, deleteAttribute, saveAttributeOrder, getDropdownAdminData, saveDropdownList, deleteDropdownList, saveDropdownItem, importDropdownItems, deleteDropdownItem, saveDropdownItemOrder, exportMasterConfig, importMasterConfig};
+  const __API = {getInitialConfig, syncSheetHeadersNow, uploadAttachment, submitMemo, searchBillsForWorkflow, updatePurchaseBill, updateBillProcessing, updatePaymentAndUtr, importModuleData, getDashboardData, deleteBillRow, deleteBfm, updateBfm, saveBfmPayment, deleteBfmPayment, getAuditLog, login, getSession, logout, changePassword, requestPasswordReset, resetPasswordWithOtp, listUsers, saveUser, setUserStatus, adminResetPassword, unlockUser, forceLogoutUser, listRoles, saveRole, deleteRole, getAttributeAdminData, saveAttribute, saveRegisterMapping, deleteAttribute, saveAttributeOrder, getDropdownAdminData, saveDropdownList, deleteDropdownList, saveDropdownItem, importDropdownItems, deleteDropdownItem, saveDropdownItemOrder, exportMasterConfig, importMasterConfig};
   /* ---------- Demo seed: users, a sample custom attribute, ~30 memos across six months ---------- */
   // Sample role accounts get random passwords: a Super Admin can reset them under Users & Access to try each role.
   const randomPw = () => 'Tmp#' + uuid().replace(/-/g, '').slice(0, 10) + 'a9';
@@ -3664,6 +3759,13 @@ function importMasterConfig(token, data) {
     table.register > tbody > tr.bfm-row > td { background: #fff; }
     table.register > tbody > tr.bfm-row > td:nth-child(3), table.register td.num, table.register td.actions, table.register td:nth-child(2) { white-space: nowrap; }
     table.register { font-size: 12px; }
+    .colpick { position: relative; display: inline-block; }
+    .colpick-menu { position: absolute; right: 0; top: 100%; z-index: 40; background: #fff; border: 1px solid #cbd5e1; border-radius: 8px;
+      box-shadow: 0 10px 30px rgba(15,23,42,.18); padding: 10px 12px; min-width: 260px; max-height: 360px; overflow-y: auto; margin-top: 4px; }
+    .colpick-menu label { display: flex; gap: 8px; align-items: center; font-size: 12.5px; padding: 3px 0; cursor: pointer; }
+    .colpick-menu .colpick-sec { font-size: 11px; font-weight: 700; color: #64748b; text-transform: uppercase; margin: 8px 0 2px; }
+    table.flags td.c, table.flags th.c { text-align: center; }
+    table.flags tr.sec-head td { background: #f1f5f9; font-weight: 700; font-size: 12px; }
     table.register th { padding: 6px; white-space: normal; }
     table.register > tbody > tr.bfm-row > td { padding: 5px 6px; }
     table.register .btn-xs { padding: 3px 6px; }
@@ -3831,18 +3933,22 @@ function importMasterConfig(token, data) {
               <input type="text" id="purchaseSearchInput" placeholder="Search BFM No, supplier, department, invoice, PO…" oninput="renderPurchaseRegister()" />
               <select id="purRegSchool" class="dash-school" onchange="renderPurchaseRegister()"></select>
               <select id="purRegStatus" onchange="renderPurchaseRegister()"><option value="">All processing statuses</option></select>
-              <button type="button" class="btn btn-secondary" onclick="loadPurchaseSearch()">↻ Refresh</button>
+              <div style="display:flex;gap:8px;">
+                <button type="button" class="btn btn-secondary" onclick="loadPurchaseSearch()">↻ Refresh</button>
+                <div class="colpick">
+                  <button type="button" class="btn btn-secondary" onclick="toggleColPicker(event)" title="Choose the columns shown in the register">☰ Columns</button>
+                  <div id="purColMenu" class="colpick-menu hidden" onclick="event.stopPropagation()"></div>
+                </div>
+              </div>
             </div>
             <div style="overflow-x:auto;">
               <table class="register">
-                <thead><tr>
-                  <th style="width:28px;"></th><th>BFM No</th><th>BFM Date</th><th>School / Unit</th><th>Indenting Dept</th><th>Supplier</th>
-                  <th class="num">Invoices</th><th class="num">Net Payable</th><th class="num">Paid</th><th>Bill Processing</th><th>Payment</th><th>Actions</th>
-                </tr></thead>
+                <thead id="purRegHead"></thead>
                 <tbody id="purchaseSearchBody"><tr><td colspan="12" class="muted">Loading…</td></tr></tbody>
               </table>
             </div>
-            <div class="muted" style="font-size:11.5px;margin-top:8px;">Click ▸ to see the invoice rows of a BFM. Modify opens the BFM in the entry form.</div>
+            <div class="muted" style="font-size:11.5px;margin-top:8px;">Click ▸ to see the invoice rows of a BFM. Modify opens the BFM in the entry form.
+              Use ☰ Columns to show or hide columns (your choice is remembered on this computer). Admins choose which attributes are available under Master Configuration ▸ BFM Register &amp; Import / Export.</div>
           </div>
         </div>
         <div class="mod-view active" id="work-purchase">
@@ -4046,6 +4152,7 @@ function importMasterConfig(token, data) {
       <section id="tab-admin" class="tab-panel">
         <div class="subtabs">
           <button class="subtab-btn" data-sub="sub-attrs" data-perm="ADMIN_ATTRIBUTES" onclick="switchSubTab('sub-attrs')">Attribute Configuration</button>
+          <button class="subtab-btn" data-sub="sub-regmap" data-perm="ADMIN_ATTRIBUTES" onclick="switchSubTab('sub-regmap')">BFM Register &amp; Import / Export</button>
           <button class="subtab-btn" data-sub="sub-dropdowns" data-perm="ADMIN_DROPDOWNS" onclick="switchSubTab('sub-dropdowns')">Master Dropdowns</button>
           <button class="subtab-btn" data-sub="sub-mapping" data-perm="ADMIN_MAPPING" onclick="switchSubTab('sub-mapping')">School ↔ Department Mapping</button>
           <button class="subtab-btn" data-sub="sub-users" data-perm="ADMIN_USERS" onclick="switchSubTab('sub-users')">Users &amp; Access</button>
@@ -4068,7 +4175,7 @@ function importMasterConfig(token, data) {
               <table>
                 <thead><tr>
                   <th style="width:44px;">#</th><th>Label</th><th>Field Key</th><th>Type</th><th>Dropdown List</th>
-                  <th>Required</th><th>Visible</th><th>Kind</th><th>Position</th><th>Actions</th>
+                  <th>Required</th><th>Visible</th><th title="Shown as a BFM Register column">Register</th><th>Import</th><th>Export</th><th>Kind</th><th>Position</th><th>Actions</th>
                 </tr></thead>
                 <tbody id="attrTableBody"></tbody>
               </table>
@@ -4079,6 +4186,36 @@ function importMasterConfig(token, data) {
               <button type="button" class="btn btn-secondary" onclick="exportAttributeConfig()">Export all attributes (Excel)</button>
 
               <span class="muted" style="font-size:12px;">Use ↑ ↓ to change position within the section (sub-attributes move with their main attribute), then save.</span>
+            </div>
+          </div>
+        </div>
+
+        <!-- BFM Register mapping and import / export options -->
+        <div id="sub-regmap" class="subtab-panel">
+          <div class="card">
+            <div class="card-head"><h2>BFM Register columns &amp; Import / Export options</h2>
+              <div class="actions">
+                <select id="regMapModule" style="width:auto;min-width:240px;" onchange="renderRegMap()"></select>
+              </div></div>
+            <div class="info-box">
+              <strong>In BFM Register</strong>: the attribute is offered as a column of the BFM Register (Purchase ▸ BFM Register). Each user can still hide columns with ☰ Columns.<br>
+              <strong>Import</strong>: the attribute is a column of the import template and is read from import files. Mandatory and workflow attributes always stay importable.<br>
+              <strong>Export</strong>: the attribute is included when records are exported to Excel, PDF or PowerPoint.
+            </div>
+            <div style="overflow-x:auto;">
+              <table class="flags">
+                <thead><tr><th>Attribute</th><th>Type</th><th>Kind</th>
+                  <th class="c">In BFM Register<br><a href="#" onclick="regMapAll('inRegister');return false;" style="font-size:11px;font-weight:400;">all / none</a></th>
+                  <th class="c">Import<br><a href="#" onclick="regMapAll('allowImport');return false;" style="font-size:11px;font-weight:400;">all / none</a></th>
+                  <th class="c">Export<br><a href="#" onclick="regMapAll('allowExport');return false;" style="font-size:11px;font-weight:400;">all / none</a></th></tr></thead>
+                <tbody id="regMapBody"><tr><td colspan="6" class="muted">Loading…</td></tr></tbody>
+              </table>
+            </div>
+            <h3 style="font-size:13px;margin:16px 0 6px;">Calculated BFM Register columns</h3>
+            <div id="regMapComputed" style="display:flex;gap:18px;flex-wrap:wrap;"></div>
+            <div class="btn-row">
+              <button type="button" class="btn btn-primary" id="btnSaveRegMap" onclick="saveRegMap()" disabled>Save Changes</button>
+              <span class="muted" style="font-size:12px;" id="regMapDirty"></span>
             </div>
           </div>
         </div>
@@ -4377,7 +4514,7 @@ function importMasterConfig(token, data) {
         <div class="field"><label for="amKey">Field key</label><input type="text" id="amKey" placeholder="auto from label" oninput="previewAttrKey()" /><span class="help muted" id="amKeyPreview" style="font-size:11px;"></span></div>
         <div class="field"><label for="amType">Type</label><select id="amType" onchange="onAttrTypeChange()"></select></div>
         <div class="field" id="amListWrap"><label for="amList">Master dropdown list <span class="req">*</span></label><select id="amList"></select></div>
-        <div class="field" id="amSectionWrap"><label for="amSection">Section</label><select id="amSection"></select></div>
+        <div class="field" id="amSectionWrap"><label for="amSection">Section</label><select id="amSection" onchange="onAttrSectionChange()"></select></div>
         <div class="field"><label for="amPlaceholder">Placeholder</label><input type="text" id="amPlaceholder" /></div>
         <div class="field" style="grid-column: span 2;"><label for="amHelp">Help text</label><input type="text" id="amHelp" /></div>
         <div class="field" id="amParentWrap"><label for="amParent">Main attribute (makes this a sub-attribute)</label>
@@ -4388,8 +4525,11 @@ function importMasterConfig(token, data) {
           <span class="help muted" style="font-size:11px;">Separate several values with | (e.g. Events|Services)</span></div>
       </div>
       <div style="display:flex;gap:20px;margin-top:14px;flex-wrap:wrap;">
-        <label class="check"><input type="checkbox" id="amRequired" /> Mandatory</label>
+        <label class="check"><input type="checkbox" id="amRequired" onchange="onAttrTypeChange()" /> Mandatory</label>
         <label class="check"><input type="checkbox" id="amVisible" checked /> Visible on screen</label>
+        <label class="check" id="amInRegisterWrap"><input type="checkbox" id="amInRegister" /> Show in BFM Register</label>
+        <label class="check" id="amAllowImportWrap"><input type="checkbox" id="amAllowImport" checked /> Include in Import</label>
+        <label class="check"><input type="checkbox" id="amAllowExport" checked /> Include in Export</label>
       </div>
       <div id="amLockNote" class="muted" style="font-size:12px;margin-top:8px;"></div>
       <div class="btn-row">
@@ -4699,6 +4839,7 @@ function importMasterConfig(token, data) {
         STATE.sections = cfg.sections || [];
         STATE.attributes = cfg.attributes || [];
         STATE.lists = cfg.lists || [];
+        STATE.register = cfg.register || STATE.register;
         STATE.lockedOptionKeys = cfg.lockedOptionKeys || [];
         STATE.procStatuses = cfg.procStatuses || [];
         STATE.paymentStatuses = cfg.paymentStatuses || [];
@@ -4759,6 +4900,7 @@ function importMasterConfig(token, data) {
       document.querySelectorAll('.subtab-panel').forEach(p => p.classList.toggle('active', p.id === subId));
       document.querySelectorAll('.subtab-btn').forEach(b => b.classList.toggle('active', b.dataset.sub === subId));
       if (subId === 'sub-attrs') loadAttrAdmin();
+      if (subId === 'sub-regmap') loadRegMap();
       if (subId === 'sub-dropdowns') loadDropdownAdmin();
       if (subId === 'sub-mapping') loadMapping();
       if (subId === 'sub-users') loadUsers();
@@ -5439,30 +5581,125 @@ function importMasterConfig(token, data) {
       return hay.indexOf(q) !== -1;
     }
 
+    /* ---------- BFM Register columns (admin mapping + per-user choice) ---------- */
+    const REG_SECTIONS_DEFAULT = ['PUR_MEMO_HEADER', 'PUR_LINE_ITEMS', 'PROC_UPDATE', 'PAY_HEADER'];
+    function regSection(key) { return ((STATE.register && STATE.register.sections) || REG_SECTIONS_DEFAULT).indexOf(key) !== -1; }
+    function importLockedUi(a) { return a.core === 'Y' || (a.required === 'Y' && !a.parentKey); }
+    const REG_NUMERIC_KEYS = ['grossAmount', 'gstPct', 'gstAmount', 'grossTotal', 'advanceAdj', 'netPayable', 'liveBalance'];
+    const REG_SUM_KEYS = ['grossAmount', 'gstAmount', 'grossTotal', 'advanceAdj', 'netPayable', 'liveBalance'];
+    const REG_ALIAS = { purchaseRemarks: 'remarks', liveBalance: 'balanceDue' };
+
+    function regRowVal(r, a) {
+      if (a.system !== 'Y') return (r.custom || {})[a.fieldKey];
+      return r[REG_ALIAS[a.fieldKey] || a.fieldKey];
+    }
+    function regCellHtml(g, a) {
+      if (a.fieldKey === 'procStatus' && a.system === 'Y') return procSummaryHtml(g.procStatuses);
+      if ((a.fieldKey === 'paymentStatus' || a.fieldKey === 'payPreview') && a.system === 'Y') return renderPayBadge(g.payStatus);
+      const rows = a.sectionKey === 'PUR_MEMO_HEADER' ? [g.rows[0]] : g.rows;
+      const numeric = a.type === 'number' || a.type === 'currency' || (a.system === 'Y' && REG_NUMERIC_KEYS.indexOf(a.fieldKey) !== -1);
+      if (numeric && (a.type === 'currency' || REG_SUM_KEYS.indexOf(a.fieldKey) !== -1 || a.system !== 'Y')) {
+        const vals = rows.map(r => regRowVal(r, a)).filter(v => v !== '' && v !== null && v !== undefined);
+        if (!vals.length) return '';
+        const tot = vals.reduce((t, v) => t + (Number(v) || 0), 0);
+        return a.type === 'number' && a.system !== 'Y' ? esc(String(Math.round(tot * 100) / 100)) : fmtRs(tot);
+      }
+      const vals = Array.from(new Set(rows.map(r => regRowVal(r, a)).filter(v => v !== '' && v !== null && v !== undefined).map(String)));
+      if (a.type === 'file') return vals.map((v, i) => `<a href="${esc(v)}" target="_blank" rel="noopener">File${vals.length > 1 ? ' ' + (i + 1) : ''}</a>`).join(' ');
+      return esc(vals.join(', '));
+    }
+    const REG_COMPUTED_FN = {
+      invoiceCount: g => String(g.rows.length), paid: g => fmtRs(g.paid), balance: g => fmtRs(g.balance), paymentCount: g => String(g.txns.length)
+    };
+
+    /** Columns the admin made available, in section / position order. */
+    function registerAvailableColumns() {
+      const cols = [];
+      ((STATE.register && STATE.register.sections) || REG_SECTIONS_DEFAULT).forEach(sec => {
+        attrsFor(sec).filter(a => a.inRegister === 'Y').forEach(a => {
+          const num = a.type === 'number' || a.type === 'currency' || REG_NUMERIC_KEYS.indexOf(a.fieldKey) !== -1;
+          cols.push({ key: a.id, label: a.label, sec: sec, num: num && a.fieldKey !== 'procStatus', html: g => regCellHtml(g, a) });
+        });
+      });
+      const reg = STATE.register || { computed: [{ key: 'invoiceCount', label: 'Invoices' }, { key: 'paid', label: 'Amount Paid' }], enabled: ['invoiceCount', 'paid'] };
+      (reg.computed || []).filter(c => (reg.enabled || []).indexOf(c.key) !== -1).forEach(c => {
+        cols.push({ key: 'calc.' + c.key, label: c.label, sec: 'calc', num: true, html: REG_COMPUTED_FN[c.key] || (() => '') });
+      });
+      return cols;
+    }
+    function regPrefKey() { return 'bfmRegHidden:' + ((STATE.user && STATE.user.email) || ''); }
+    function regHiddenCols() {
+      try { return JSON.parse(localStorage.getItem(regPrefKey()) || '[]'); } catch (e) { return STATE.regHidden || []; }
+    }
+    function setRegHiddenCols(list) {
+      STATE.regHidden = list;
+      try { localStorage.setItem(regPrefKey(), JSON.stringify(list)); } catch (e) { /* storage unavailable: keep for this session */ }
+    }
+    function registerColumns() {
+      const hidden = regHiddenCols();
+      return registerAvailableColumns().filter(c => hidden.indexOf(c.key) === -1);
+    }
+    const REG_SEC_NAMES = { PUR_MEMO_HEADER: 'Memo header', PUR_LINE_ITEMS: 'Invoice line items', PROC_UPDATE: 'Bill processing', PAY_HEADER: 'Payment', calc: 'Calculated' };
+    function renderColPicker() {
+      const menu = document.getElementById('purColMenu');
+      const hidden = regHiddenCols();
+      const all = registerAvailableColumns();
+      let lastSec = '';
+      menu.innerHTML = `<div style="display:flex;justify-content:space-between;gap:8px;margin-bottom:4px;"><strong style="font-size:12.5px;">Show columns</strong>
+          <span><a href="#" onclick="setAllRegCols(true);return false;" style="font-size:11.5px;">All</a> · <a href="#" onclick="setAllRegCols(false);return false;" style="font-size:11.5px;">None</a></span></div>` +
+        (all.length ? all.map(c => {
+          const head = c.sec !== lastSec ? `<div class="colpick-sec">${esc(REG_SEC_NAMES[c.sec] || c.sec)}</div>` : '';
+          lastSec = c.sec;
+          return head + `<label><input type="checkbox" data-k="${esc(c.key)}" ${hidden.indexOf(c.key) === -1 ? 'checked' : ''} onchange="toggleRegCol(this.dataset.k, this.checked)"> ${esc(c.label)}</label>`;
+        }).join('') : '<div class="muted" style="font-size:12px;">No columns are mapped. An admin can map attributes under Master Configuration ▸ BFM Register &amp; Import / Export.</div>') +
+        (can('ADMIN_ATTRIBUTES') ? `<div style="margin-top:8px;border-top:1px solid #e2e8f0;padding-top:6px;"><a href="#" onclick="document.getElementById('purColMenu').classList.add('hidden');switchTab('tab-admin');switchSubTab('sub-regmap');return false;" style="font-size:11.5px;">Map more attributes…</a></div>` : '');
+    }
+    function toggleColPicker(ev) {
+      ev.stopPropagation();
+      const menu = document.getElementById('purColMenu');
+      const show = menu.classList.contains('hidden');
+      if (show) renderColPicker();
+      menu.classList.toggle('hidden', !show);
+    }
+    document.addEventListener('click', () => { const m = document.getElementById('purColMenu'); if (m) m.classList.add('hidden'); });
+    function toggleRegCol(key, on) {
+      const h = regHiddenCols().filter(k => k !== key);
+      if (!on) h.push(key);
+      setRegHiddenCols(h);
+      renderPurchaseRegister();
+    }
+    function setAllRegCols(on) {
+      setRegHiddenCols(on ? [] : registerAvailableColumns().map(c => c.key));
+      renderColPicker();
+      renderPurchaseRegister();
+    }
+
     function renderPurchaseRegister() {
       const body = document.getElementById('purchaseSearchBody');
-      if (!STATE.purRows) { body.innerHTML = '<tr><td colspan="12" class="muted">Loading…</td></tr>'; return; }
+      const cols = registerColumns();
+      document.getElementById('purRegHead').innerHTML = `<tr><th style="width:28px;"></th><th>BFM No</th>${cols.map(c => `<th class="${c.num ? 'num' : ''}">${esc(c.label)}</th>`).join('')}<th>Actions</th></tr>`;
+      const span = cols.length + 3;
+      if (!STATE.purRows) { body.innerHTML = `<tr><td colspan="${span}" class="muted">Loading…</td></tr>`; return; }
       const q = document.getElementById('purchaseSearchInput').value.trim().toLowerCase();
       const school = document.getElementById('purRegSchool').value;
       const st = document.getElementById('purRegStatus').value;
       const list = groupBfms(STATE.purRows).filter(g => bfmMatches(g, q) && (!school || g.school === school) && (!st || g.procStatuses.indexOf(st) !== -1));
       document.getElementById('purRegCount').textContent = list.length + ' BFM(s) · ' + list.reduce((s, g) => s + g.rows.length, 0) + ' invoice(s) · Net ' + fmtRs(list.reduce((s, g) => s + g.net, 0));
-      if (!list.length) { body.innerHTML = '<tr><td colspan="12" class="muted">No BFMs match.</td></tr>'; return; }
+      if (!list.length) { body.innerHTML = `<tr><td colspan="${span}" class="muted">No BFMs match.</td></tr>`; return; }
       const lineCustom = attrsFor('PUR_LINE_ITEMS').filter(a => a.system !== 'Y' && a.visible !== 'N');
       body.innerHTML = list.map(g => {
         const open = STATE.expanded['p:' + g.bfmNo];
         const head = `<tr class="bfm-row">
           <td><button class="expander" data-b="${esc(g.bfmNo)}" onclick="toggleExpand('p', this.dataset.b)" title="Show invoice rows">${open ? '▾' : '▸'}</button></td>
-          <td><strong>${esc(g.bfmNo)}</strong></td><td>${esc(g.bfmDate)}</td><td>${esc(g.school)}</td><td>${esc(g.indentingDept)}</td><td>${esc(g.supplierName)}</td>
-          <td class="num">${g.rows.length}</td><td class="num">${fmtRs(g.net)}</td><td class="num">${fmtRs(g.paid)}</td>
-          <td>${procSummaryHtml(g.procStatuses)}</td><td>${renderPayBadge(g.payStatus)}</td>
+          <td><strong>${esc(g.bfmNo)}</strong></td>
+          ${cols.map(c => `<td class="${c.num ? 'num' : ''}">${c.html(g)}</td>`).join('')}
           <td class="actions">
             <button class="btn btn-secondary btn-xs" data-b="${esc(g.bfmNo)}" onclick="openBfmView(this.dataset.b)">View</button>
             ${can('PURCHASE_EDIT') ? `<button class="btn btn-secondary btn-xs" data-b="${esc(g.bfmNo)}" onclick="startModifyBfm(this.dataset.b)">Modify</button>` : ''}
             ${can('PURCHASE_DELETE') ? `<button class="btn btn-danger btn-xs" data-b="${esc(g.bfmNo)}" onclick="deleteBfmUi(this.dataset.b)">Delete</button>` : ''}
           </td></tr>`;
         if (!open) return head;
-        return head + `<tr class="detail-row"><td colspan="12">
+        return head + `<tr class="detail-row"><td colspan="${cols.length + 3}">
           <h4>Invoice rows of ${esc(g.bfmNo)}</h4>
           <table><thead><tr><th>Invoice No</th><th>Invoice Date</th><th class="num">Gross</th><th class="num">GST</th><th class="num">Net Payable</th>
             ${lineCustom.map(a => `<th>${esc(a.label)}</th>`).join('')}
@@ -5475,6 +5712,86 @@ function importMasterConfig(token, data) {
               ${can('PURCHASE_DELETE') ? `<button class="btn btn-danger btn-xs" onclick="deleteRowUi(${r.rowRef})">Delete row</button>` : ''}</td></tr>`).join('')}</tbody></table>
         </td></tr>`;
       }).join('');
+    }
+
+
+    /* ---------- Master Configuration: BFM Register mapping & import / export options ---------- */
+    STATE.regMap = { attrs: [], computed: [], enabled: [], dirty: false };
+    function loadRegMap() {
+      Promise.all([api('getAttributeAdminData'), api('getInitialConfig')]).then(([data, cfg]) => {
+        STATE.sections = data.sections;
+        STATE.register = cfg.register || STATE.register;
+        STATE.regMap = { attrs: data.attributes.map(a => Object.assign({}, a)), computed: (STATE.register || {}).computed || [],
+          enabled: ((STATE.register || {}).enabled || []).slice(), dirty: false };
+        const sel = document.getElementById('regMapModule');
+        const keep = sel.value;
+        const mods = Array.from(new Set(STATE.sections.map(s => s.module)));
+        sel.innerHTML = '<option value="__bfm">BFM-related attributes (all modules)</option>' + mods.map(m => `<option value="${esc(m)}">${esc(m)}</option>`).join('');
+        sel.value = keep && (keep === '__bfm' || mods.indexOf(keep) !== -1) ? keep : '__bfm';
+        renderRegMap();
+      }).catch(err => showToast(err.message, 'error'));
+    }
+    function regMapSections() {
+      const v = document.getElementById('regMapModule').value;
+      return STATE.sections.filter(s => v === '__bfm' ? regSection(s.key) : s.module === v);
+    }
+    function renderRegMap() {
+      const rm = STATE.regMap;
+      const body = document.getElementById('regMapBody');
+      body.innerHTML = regMapSections().map(sec => {
+        const list = rm.attrs.filter(a => a.sectionKey === sec.key).sort((a, b) => a.position - b.position);
+        if (!list.length) return '';
+        const isReg = regSection(sec.key);
+        return `<tr class="sec-head"><td colspan="6">${esc(sec.subModule)} ▸ ${esc(sec.section)}</td></tr>` + list.map(a => {
+          const kind = a.system !== 'Y' ? '<span class="badge badge-info">Custom</span>' : '<span class="badge badge-muted">Built-in</span>';
+          const lockImp = a.type === 'readonly' || importLockedUi(a);
+          return `<tr><td>${a.parentKey ? '↳ ' : ''}<strong>${esc(a.label)}</strong>${a.visible === 'N' ? ' <span class="badge badge-warn">Hidden</span>' : ''}</td>
+            <td>${esc(TYPE_LABELS[a.type] || a.type)}</td><td>${kind}</td>
+            <td class="c">${isReg ? `<input type="checkbox" data-id="${esc(a.id)}" ${a.inRegister === 'Y' ? 'checked' : ''} onchange="regMapSet(this.dataset.id,'inRegister',this.checked)">` : '<span class="muted">n/a</span>'}</td>
+            <td class="c">${a.type === 'readonly' ? '<span class="muted">n/a</span>' : `<input type="checkbox" data-id="${esc(a.id)}" ${a.allowImport !== 'N' ? 'checked' : ''} ${lockImp ? 'disabled title="Mandatory / workflow attribute: always importable"' : ''} onchange="regMapSet(this.dataset.id,'allowImport',this.checked)">`}</td>
+            <td class="c"><input type="checkbox" data-id="${esc(a.id)}" ${a.allowExport !== 'N' ? 'checked' : ''} onchange="regMapSet(this.dataset.id,'allowExport',this.checked)"></td></tr>`;
+        }).join('');
+      }).join('') || '<tr><td colspan="6" class="muted">No attributes.</td></tr>';
+      document.getElementById('regMapComputed').innerHTML = rm.computed.map(c =>
+        `<label class="check"><input type="checkbox" data-k="${esc(c.key)}" ${rm.enabled.indexOf(c.key) !== -1 ? 'checked' : ''} onchange="regMapComputed(this.dataset.k,this.checked)"> ${esc(c.label)}</label>`).join('');
+      document.getElementById('btnSaveRegMap').disabled = !rm.dirty;
+      document.getElementById('regMapDirty').textContent = rm.dirty ? 'You have unsaved changes.' : '';
+    }
+    function regMapSet(id, field, on) {
+      const a = STATE.regMap.attrs.find(x => x.id === id);
+      if (!a) return;
+      a[field] = on ? 'Y' : 'N';
+      a._changed = true;
+      STATE.regMap.dirty = true;
+      renderRegMap();
+    }
+    function regMapAll(field) {
+      const secs = regMapSections().map(s => s.key).filter(k => field !== 'inRegister' || regSection(k));
+      const list = STATE.regMap.attrs.filter(a => secs.indexOf(a.sectionKey) !== -1 &&
+        !(field === 'allowImport' && (a.type === 'readonly' || importLockedUi(a))));
+      const on = !list.every(a => a[field] === 'Y' || (field !== 'inRegister' && a[field] !== 'N'));
+      list.forEach(a => { a[field] = on ? 'Y' : 'N'; a._changed = true; });
+      STATE.regMap.dirty = true;
+      renderRegMap();
+    }
+    function regMapComputed(key, on) {
+      const e = STATE.regMap.enabled.filter(k => k !== key);
+      if (on) e.push(key);
+      STATE.regMap.enabled = STATE.regMap.computed.map(c => c.key).filter(k => e.indexOf(k) !== -1);
+      STATE.regMap.dirty = true;
+      renderRegMap();
+    }
+    function saveRegMap() {
+      const rm = STATE.regMap;
+      const attrs = rm.attrs.filter(a => a._changed).map(a => ({ id: a.id, inRegister: a.inRegister === 'Y', allowImport: a.allowImport !== 'N', allowExport: a.allowExport !== 'N' }));
+      api('saveRegisterMapping', { attrs: attrs, computed: rm.enabled }).then(res => {
+        STATE.attributes = res.bundle.attributes;
+        STATE.lists = res.bundle.lists;
+        STATE.register = res.bundle.register;
+        if (STATE.purRows) renderPurchaseRegister();
+        showToast('Saved — ' + res.changed + ' attribute(s) updated.', 'success');
+        loadRegMap();
+      }).catch(err => showToast(err.message, 'error'));
     }
 
     function toggleExpand(kind, bfmNo) {
@@ -6115,6 +6432,9 @@ function importMasterConfig(token, data) {
           <td>${isList ? (locked ? '<span class="muted">Workflow statuses (fixed)</span>' : esc(listName(a.listId) || '— not set —')) : '<span class="muted">—</span>'}</td>
           <td>${a.type === 'readonly' ? '<span class="muted">n/a</span>' : (a.required === 'Y' ? 'Yes' : 'No')}</td>
           <td>${a.visible === 'Y' ? 'Yes' : '<span class="badge badge-warn">Hidden</span>'}</td>
+          <td>${regSection(a.sectionKey) ? (a.inRegister === 'Y' ? 'Yes' : 'No') : '<span class="muted">n/a</span>'}</td>
+          <td>${a.type === 'readonly' ? '<span class="muted">n/a</span>' : (a.allowImport === 'N' ? 'No' : 'Yes')}</td>
+          <td>${a.allowExport === 'N' ? 'No' : 'Yes'}</td>
           <td>${kind}</td>
           <td class="actions">
             <button class="btn btn-secondary btn-xs" ${sibIdx === 0 ? 'disabled' : ''} data-id="${esc(a.id)}" onclick="moveAttr(this.dataset.id,-1)" title="Move up">↑</button>
@@ -6129,7 +6449,7 @@ function importMasterConfig(token, data) {
       };
       body.innerHTML = tree.map((node, i) =>
         row(node.a, i, tree.length, false) + node.kids.map((k, j) => row(k, j, node.kids.length, true)).join('')
-      ).join('') || '<tr><td colspan="10" class="muted">No attributes in this section.</td></tr>';
+      ).join('') || '<tr><td colspan="13" class="muted">No attributes in this section.</td></tr>';
     }
 
     function moveAttr(id, dir) {
@@ -6194,6 +6514,15 @@ function importMasterConfig(token, data) {
       req.disabled = t === 'readonly';
       if (t === 'readonly') req.checked = false;
       document.getElementById('amPlaceholder').disabled = ['checkbox', 'file', 'date', 'select', 'multiselect', 'readonly'].indexOf(t) !== -1;
+      const imp = document.getElementById('amAllowImport');
+      imp.disabled = t === 'readonly' || imp.dataset.locked === '1' || document.getElementById('amRequired').checked;
+      if (imp.disabled && t !== 'readonly') imp.checked = true;
+      document.getElementById('amAllowImportWrap').title = imp.disabled ? (t === 'readonly' ? 'Calculated attributes are never imported.' : 'Mandatory and workflow attributes are always importable.') : '';
+    }
+
+    function onAttrSectionChange() {
+      const show = regSection(document.getElementById('amSection').value);
+      document.getElementById('amInRegisterWrap').classList.toggle('hidden', !show);
     }
 
     function onAttrParentChange() {
@@ -6269,6 +6598,11 @@ function importMasterConfig(token, data) {
       vis.checked = a ? a.visible === 'Y' : true;
       req.disabled = false;
       vis.disabled = false;
+      document.getElementById('amInRegister').checked = a ? a.inRegister === 'Y' : false;
+      document.getElementById('amAllowImport').checked = a ? a.allowImport !== 'N' : true;
+      document.getElementById('amAllowExport').checked = a ? a.allowExport !== 'N' : true;
+      document.getElementById('amAllowImport').dataset.locked = a && importLockedUi(a) ? '1' : '';
+      onAttrSectionChange();
       const notes = [];
       if (isCore) notes.push('⚠ This attribute is used by the workflow. If you hide it or make it optional, the system fills a default where it can (for example today\'s date, the signed-in user\'s name, or an automatic Invoice No) — check the screens after the change.');
       if (fixedList) notes.push('Its options come from the "' + ((STATE.admin.attrLists || []).find(l => l.id === a.listId) || {}).name + '" list under Master Dropdowns, where you can add and re-order statuses. The built-in statuses cannot be renamed or deleted because the payment logic uses them.');
@@ -6293,7 +6627,10 @@ function importMasterConfig(token, data) {
         placeholder: document.getElementById('amPlaceholder').value.trim(),
         helpText: document.getElementById('amHelp').value.trim(),
         required: document.getElementById('amRequired').checked,
-        visible: document.getElementById('amVisible').checked
+        visible: document.getElementById('amVisible').checked,
+        inRegister: regSection(document.getElementById('amSection').value) && document.getElementById('amInRegister').checked,
+        allowImport: document.getElementById('amAllowImport').checked,
+        allowExport: document.getElementById('amAllowExport').checked
       };
       if (!payload.label) { showToast('Label is required.', 'error'); return; }
       api('saveAttribute', payload).then(res => {
@@ -6305,7 +6642,7 @@ function importMasterConfig(token, data) {
     function exportAttributeConfig() {
       const lists = STATE.admin.attrLists || [];
       const rows = [['Module', 'Sub-Module', 'Section', 'Position', 'Label', 'Field Key', 'Type', 'Main Attribute', 'Show When',
-        'Dropdown List', 'Required', 'Visible', 'Built-in', 'Mandatory (core)', 'Placeholder', 'Help Text', 'Updated At', 'Updated By']];
+        'Dropdown List', 'Required', 'Visible', 'In BFM Register', 'Import', 'Export', 'Built-in', 'Mandatory (core)', 'Placeholder', 'Help Text', 'Updated At', 'Updated By']];
       STATE.sections.forEach(sec => {
         const ids = flattenTree(attrTree(STATE.admin.attrs.filter(a => a.sectionKey === sec.key).sort((a, b) => a.position - b.position).map(a => a.id)));
         ids.forEach((id, i) => {
@@ -6313,7 +6650,7 @@ function importMasterConfig(token, data) {
           const parent = a.parentKey ? STATE.admin.attrs.find(x => x.sectionKey === sec.key && x.fieldKey === a.parentKey) : null;
           const l = lists.find(x => x.id === a.listId);
           rows.push([sec.module, sec.subModule, sec.section, i + 1, a.label, a.fieldKey, TYPE_LABELS[a.type] || a.type,
-            parent ? parent.label : '', a.showWhen || '', l ? l.name : '', a.required, a.visible, a.system, a.core,
+            parent ? parent.label : '', a.showWhen || '', l ? l.name : '', a.required, a.visible, a.inRegister || 'N', a.allowImport || 'Y', a.allowExport || 'Y', a.system, a.core,
             a.placeholder, a.helpText, a.updatedAt, a.updatedBy]);
         });
       });
@@ -6349,6 +6686,8 @@ function importMasterConfig(token, data) {
       api('getInitialConfig').then(cfg => {
         STATE.attributes = cfg.attributes || [];
         STATE.lists = cfg.lists || [];
+        STATE.register = cfg.register || STATE.register;
+        if (STATE.purRows) renderPurchaseRegister();
         STATE.procStatuses = cfg.procStatuses || STATE.procStatuses;
         STATE.paymentStatuses = cfg.paymentStatuses || STATE.paymentStatuses;
         populateStaticDropdowns();
@@ -7099,49 +7438,55 @@ function importMasterConfig(token, data) {
     /* =====================================================================
      * Records export (Excel / PDF / PPT) for each module
      * ===================================================================== */
+    /** Export columns tagged with a: 'SECTION.key' are dropped when that attribute's export is switched off. */
+    function exportAllowed(col) {
+      if (!col.a) return true;
+      const a = STATE.attributes.find(x => x.id === col.a);
+      return !a || a.allowExport !== 'N';
+    }
     function attrLabel(sectionKey, key, fallback) {
       const a = STATE.attributes.find(x => x.sectionKey === sectionKey && x.fieldKey === key);
       return a ? a.label : fallback;
     }
     function customCols(sectionKey) {
-      return attrsFor(sectionKey).filter(a => a.system !== 'Y').map(a => ({ h: a.label, f: b => (b.custom || {})[a.fieldKey] ?? '' }));
+      return attrsFor(sectionKey).filter(a => a.system !== 'Y' && a.allowExport !== 'N').map(a => ({ h: a.label, f: b => (b.custom || {})[a.fieldKey] ?? '' }));
     }
     function recordColumns(m) {
       const L = attrLabel;
       if (m === 'purchase') return [
-        { h: 'BFM No', f: b => b.bfmNo, c: 1 }, { h: L('PUR_MEMO_HEADER', 'bfmDate', 'BFM Date'), f: b => b.bfmDate, c: 1 },
-        { h: L('PUR_MEMO_HEADER', 'submittedBy', 'Submitted By'), f: b => b.submittedBy },
-        { h: L('PUR_MEMO_HEADER', 'school', 'School / Unit'), f: b => b.school, c: 1 },
-        { h: L('PUR_MEMO_HEADER', 'indentingDept', 'Indenting Dept'), f: b => b.indentingDept },
-        { h: L('PUR_MEMO_HEADER', 'budgetDept', 'Budget Dept'), f: b => b.budgetDept, c: 1 },
-        { h: L('PUR_MEMO_HEADER', 'budgetRefNo', 'Budget Ref No'), f: b => b.budgetRefNo },
-        { h: L('PUR_MEMO_HEADER', 'category', 'Category'), f: b => b.category, c: 1 },
-        { h: L('PUR_MEMO_HEADER', 'supplierName', 'Supplier Name'), f: b => b.supplierName, c: 1 },
-        { h: L('PUR_MEMO_HEADER', 'supplierGstin', 'Supplier GSTIN'), f: b => b.supplierGstin },
-        { h: L('PUR_MEMO_HEADER', 'poNo', 'PO / Work Order No'), f: b => b.poNo }, { h: L('PUR_MEMO_HEADER', 'poDate', 'PO Date'), f: b => b.poDate },
-        { h: L('PUR_LINE_ITEMS', 'invoiceNo', 'Invoice No'), f: b => b.invoiceNo, c: 1 }, { h: L('PUR_LINE_ITEMS', 'invoiceDate', 'Invoice Date'), f: b => b.invoiceDate },
-        { h: L('PUR_LINE_ITEMS', 'grossAmount', 'Gross Amount'), f: b => b.grossAmount, n: 1 }, { h: L('PUR_LINE_ITEMS', 'gstPct', 'GST %'), f: b => b.gstPct, n: 1 },
-        { h: L('PUR_LINE_ITEMS', 'gstAmount', 'GST Amount'), f: b => b.gstAmount, n: 1 }, { h: L('PUR_LINE_ITEMS', 'grossTotal', 'Gross Total'), f: b => b.grossTotal, n: 1 },
-        { h: L('PUR_LINE_ITEMS', 'advanceAdj', 'Advance Adjusted'), f: b => b.advanceAdj, n: 1 },
-        { h: L('PUR_LINE_ITEMS', 'netPayable', 'Net Payable'), f: b => b.netPayable, n: 1, c: 1 },
-        { h: L('PUR_MEMO_HEADER', 'purchaseRemarks', 'Remarks (Purchase)'), f: b => b.remarks },
+        { h: 'BFM No', f: b => b.bfmNo, c: 1 }, { a: 'PUR_MEMO_HEADER.bfmDate', h: L('PUR_MEMO_HEADER', 'bfmDate', 'BFM Date'), f: b => b.bfmDate, c: 1 },
+        { a: 'PUR_MEMO_HEADER.submittedBy', h: L('PUR_MEMO_HEADER', 'submittedBy', 'Submitted By'), f: b => b.submittedBy },
+        { a: 'PUR_MEMO_HEADER.school', h: L('PUR_MEMO_HEADER', 'school', 'School / Unit'), f: b => b.school, c: 1 },
+        { a: 'PUR_MEMO_HEADER.indentingDept', h: L('PUR_MEMO_HEADER', 'indentingDept', 'Indenting Dept'), f: b => b.indentingDept },
+        { a: 'PUR_MEMO_HEADER.budgetDept', h: L('PUR_MEMO_HEADER', 'budgetDept', 'Budget Dept'), f: b => b.budgetDept, c: 1 },
+        { a: 'PUR_MEMO_HEADER.budgetRefNo', h: L('PUR_MEMO_HEADER', 'budgetRefNo', 'Budget Ref No'), f: b => b.budgetRefNo },
+        { a: 'PUR_MEMO_HEADER.category', h: L('PUR_MEMO_HEADER', 'category', 'Category'), f: b => b.category, c: 1 },
+        { a: 'PUR_MEMO_HEADER.supplierName', h: L('PUR_MEMO_HEADER', 'supplierName', 'Supplier Name'), f: b => b.supplierName, c: 1 },
+        { a: 'PUR_MEMO_HEADER.supplierGstin', h: L('PUR_MEMO_HEADER', 'supplierGstin', 'Supplier GSTIN'), f: b => b.supplierGstin },
+        { a: 'PUR_MEMO_HEADER.poNo', h: L('PUR_MEMO_HEADER', 'poNo', 'PO / Work Order No'), f: b => b.poNo }, { a: 'PUR_MEMO_HEADER.poDate', h: L('PUR_MEMO_HEADER', 'poDate', 'PO Date'), f: b => b.poDate },
+        { a: 'PUR_LINE_ITEMS.invoiceNo', h: L('PUR_LINE_ITEMS', 'invoiceNo', 'Invoice No'), f: b => b.invoiceNo, c: 1 }, { a: 'PUR_LINE_ITEMS.invoiceDate', h: L('PUR_LINE_ITEMS', 'invoiceDate', 'Invoice Date'), f: b => b.invoiceDate },
+        { a: 'PUR_LINE_ITEMS.grossAmount', h: L('PUR_LINE_ITEMS', 'grossAmount', 'Gross Amount'), f: b => b.grossAmount, n: 1 }, { a: 'PUR_LINE_ITEMS.gstPct', h: L('PUR_LINE_ITEMS', 'gstPct', 'GST %'), f: b => b.gstPct, n: 1 },
+        { a: 'PUR_LINE_ITEMS.gstAmount', h: L('PUR_LINE_ITEMS', 'gstAmount', 'GST Amount'), f: b => b.gstAmount, n: 1 }, { a: 'PUR_LINE_ITEMS.grossTotal', h: L('PUR_LINE_ITEMS', 'grossTotal', 'Gross Total'), f: b => b.grossTotal, n: 1 },
+        { a: 'PUR_LINE_ITEMS.advanceAdj', h: L('PUR_LINE_ITEMS', 'advanceAdj', 'Advance Adjusted'), f: b => b.advanceAdj, n: 1 },
+        { a: 'PUR_LINE_ITEMS.netPayable', h: L('PUR_LINE_ITEMS', 'netPayable', 'Net Payable'), f: b => b.netPayable, n: 1, c: 1 },
+        { a: 'PUR_MEMO_HEADER.purchaseRemarks', h: L('PUR_MEMO_HEADER', 'purchaseRemarks', 'Remarks (Purchase)'), f: b => b.remarks },
         { h: 'Bill Processing', f: b => b.procStatus, c: 1 }, { h: 'Payment Status', f: b => b.paymentStatus, c: 1 }
       ].concat(customCols('PUR_MEMO_HEADER'), customCols('PUR_LINE_ITEMS'));
       if (m === 'processing') return [
         { h: 'BFM No', f: b => b.bfmNo, c: 1 }, { h: 'BFM Date', f: b => b.bfmDate, c: 1 }, { h: 'School / Unit', f: b => b.school, c: 1 },
         { h: 'Indenting Dept', f: b => b.indentingDept }, { h: 'Budget Dept', f: b => b.budgetDept }, { h: 'Supplier', f: b => b.supplierName, c: 1 },
         { h: 'Invoice No', f: b => b.invoiceNo, c: 1 }, { h: 'Net Payable', f: b => b.netPayable, n: 1, c: 1 },
-        { h: L('PROC_UPDATE', 'procStatus', 'Finance Status Bill Processing'), f: b => b.procStatus, c: 1 },
-        { h: L('PROC_UPDATE', 'billReceivedBy', 'Bill Received By'), f: b => b.billReceivedBy },
-        { h: L('PROC_UPDATE', 'dateOfReceipt', 'Date of Receipt'), f: b => b.dateOfReceipt },
-        { h: L('PROC_UPDATE', 'erpVoucherDate', 'ERP Voucher Date'), f: b => b.erpVoucherDate, c: 1 },
-        { h: L('PROC_UPDATE', 'erpJvNo', 'ERP JV No'), f: b => b.erpJvNo, c: 1 }, { h: 'Payment Status', f: b => b.paymentStatus }
+        { a: 'PROC_UPDATE.procStatus', h: L('PROC_UPDATE', 'procStatus', 'Finance Status Bill Processing'), f: b => b.procStatus, c: 1 },
+        { a: 'PROC_UPDATE.billReceivedBy', h: L('PROC_UPDATE', 'billReceivedBy', 'Bill Received By'), f: b => b.billReceivedBy },
+        { a: 'PROC_UPDATE.dateOfReceipt', h: L('PROC_UPDATE', 'dateOfReceipt', 'Date of Receipt'), f: b => b.dateOfReceipt },
+        { a: 'PROC_UPDATE.erpVoucherDate', h: L('PROC_UPDATE', 'erpVoucherDate', 'ERP Voucher Date'), f: b => b.erpVoucherDate, c: 1 },
+        { a: 'PROC_UPDATE.erpJvNo', h: L('PROC_UPDATE', 'erpJvNo', 'ERP JV No'), f: b => b.erpJvNo, c: 1 }, { h: 'Payment Status', f: b => b.paymentStatus }
       ].concat(customCols('PROC_UPDATE'));
       return [
         { h: 'BFM No', f: b => b.bfmNo, c: 1 }, { h: 'Supplier', f: b => b.supplierName, c: 1 }, { h: 'Invoice No', f: b => b.invoiceNo, c: 1 },
         { h: 'ERP JV No', f: b => b.erpJvNo }, { h: 'Net Payable', f: b => b.netPayable, n: 1, c: 1 }, { h: 'Amount Paid', f: b => b.amountPaid, n: 1, c: 1 },
-        { h: 'Balance', f: b => b.balanceDue, n: 1, c: 1 }, { h: L('PAY_HEADER', 'paymentStatus', 'Finance Status Payments'), f: b => b.paymentStatus, c: 1 },
-        { h: 'Latest Payment Date', f: b => b.latestPaymentDate, c: 1 }, { h: L('PAY_HEADER', 'processedBy', 'Payment Processed By'), f: b => b.paymentProcessedBy },
+        { h: 'Balance', f: b => b.balanceDue, n: 1, c: 1 }, { a: 'PAY_HEADER.paymentStatus', h: L('PAY_HEADER', 'paymentStatus', 'Finance Status Payments'), f: b => b.paymentStatus, c: 1 },
+        { h: 'Latest Payment Date', f: b => b.latestPaymentDate, c: 1 }, { a: 'PAY_HEADER.processedBy', h: L('PAY_HEADER', 'processedBy', 'Payment Processed By'), f: b => b.paymentProcessedBy },
         { h: 'Payment Ref No', f: b => b.paymentRefSummary }
       ].concat(customCols('PAY_HEADER'));
     }
@@ -7155,7 +7500,7 @@ function importMasterConfig(token, data) {
       let rows;
       try { rows = await api('searchBillsForWorkflow', q, pf, yf); } catch (err) { showToast(err.message, 'error'); return; }
       if (!rows.length) { showToast('No records match the current search / filter.', 'error'); return; }
-      const cols = recordColumns(m);
+      const cols = recordColumns(m).filter(exportAllowed);
       const title = MODULE_TITLES[m] + ' Records';
       const filterNote = [q && 'Search: ' + q, pf && 'Status: ' + pf, yf && 'Status: ' + yf].filter(Boolean).join(' · ') || 'All records';
       try {
@@ -7209,7 +7554,7 @@ function importMasterConfig(token, data) {
 
     function importColumns(kind) {
       const fromAttrs = (sectionKey, opts) => attrsFor(sectionKey)
-        .filter(a => a.type !== 'readonly' && a.visible !== 'N' && (!opts || !opts.customOnly || a.system !== 'Y'))
+        .filter(a => a.type !== 'readonly' && a.visible !== 'N' && a.allowImport !== 'N' && (!opts || !opts.customOnly || a.system !== 'Y'))
         .map(a => ({
           header: a.label, key: a.fieldKey, custom: a.system !== 'Y', type: a.type, required: isRequired(a) && !a.parentKey,
           values: a.fieldKey === 'procStatus' ? STATE.procStatuses : (a.listId ? listValues(a.listId) : (a.type === 'checkbox' ? ['Yes', 'No'] : null)),

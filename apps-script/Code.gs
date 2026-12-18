@@ -13,7 +13,7 @@ const SHEET_TRACKER = 'Master_Tracker';
 const SHEET_PAYMENT_LOG = 'Payment_Log';
 const FINANCE_NOTIFY_EMAIL = ''; // Optional: e.g. 'finance@srmap.edu.in'
 const PROTECTED_SHEET_ALLOWED_EDITORS = []; // Optional: e.g. ['admin@srmap.edu.in']
-const INIT_CACHE_KEY = 'INIT_OK_V5';
+const INIT_CACHE_KEY = 'INIT_OK_V6';
 const SHEET_DELETED = 'Deleted_Bills';
 const DELETED_HEADERS = ['Deleted At', 'Deleted By', 'Reason', 'BFM No', 'Invoice No', 'Net Payable', 'Row Data (JSON)'];
 const CUSTOM_COL_START = 31; // Custom attribute columns start after AD (30)
@@ -75,6 +75,7 @@ function getInitialConfig(token) {
     sections: ATTR_SECTIONS,
     attributes: bundle.attributes,
     lists: bundle.lists,
+    register: bundle.register,
     lockedOptionKeys: LOCKED_OPTION_KEYS
   };
 }
@@ -862,6 +863,14 @@ function importModuleData(token, module, rows) {
   rows = (Array.isArray(rows) ? rows : []).filter(r => r && typeof r === 'object');
   if (!rows.length) throw new Error('The file has no data rows.');
   if (rows.length > IMPORT_MAX_ROWS) throw new Error('Import up to ' + IMPORT_MAX_ROWS + ' rows at a time.');
+
+  // Attributes whose import is switched off in Master Configuration are ignored.
+  const impSections = { purchase: ['PUR_MEMO_HEADER', 'PUR_LINE_ITEMS'], processing: ['PROC_UPDATE'], payment: ['PAY_TRANCHES', 'PAY_HEADER'] }[module];
+  const blocked = getActiveAttributes_().filter(a => impSections.indexOf(a.sectionKey) !== -1 && a.allowImport === 'N');
+  rows.forEach(r => blocked.forEach(a => {
+    if (a.system === 'Y') delete r[a.fieldKey];
+    else if (r.custom) delete r.custom[a.fieldKey];
+  }));
 
   const results = [];
   const tracker = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEET_TRACKER);
