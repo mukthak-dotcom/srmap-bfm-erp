@@ -1,0 +1,37 @@
+# SRM AP Payment Process ERP — BFM Portal
+
+Bill Forwarding Memo (BFM) workflow for **SRM University AP**: Office of the CFAO and Directorate of Procurement.
+
+**Purchase Memo Entry → Bill Processing & ERP → Payment & UTR**, with role-based access, Master Configuration, dashboards, Excel import and Excel / PDF / PPT export.
+
+## What is in this repository
+
+| Path | What it is |
+|---|---|
+| `index.html` | The complete app as one web page. GitHub Pages serves it. |
+| `apps-script/` | The production version for Google Apps Script, backed by a Google Sheet (`Code.gs`, `Auth.gs`, `Admin.gs`, `Index.html`, `appsscript.json`). |
+| `docs/DEPLOYMENT.md` | Full installation, deployment and feature guide. |
+
+## Two ways to run it
+
+**1. GitHub Pages (`index.html`): preview and training**
+- Opens in any browser. No server is needed.
+- Data is stored in each visitor's own browser. Records are **not shared** between people.
+- Use it for demos, training and setting up the Master Configuration.
+
+**2. Google Apps Script (`apps-script/`): live use by all staff**
+- Everyone works on the same Google Sheet.
+- Sign-in, emails (password reset, new users) and file uploads to Google Drive are real.
+- See `docs/DEPLOYMENT.md`, sections 1–2.
+
+To move the setup from one to the other, use **Master Configuration → Configuration Transfer** to export the configuration from GitHub Pages and import it into Apps Script.
+
+## Turn on GitHub Pages
+
+Repository **Settings → Pages → Build and deployment → Source: Deploy from a branch → Branch: `main`, folder `/ (root)` → Save**.
+
+After about a minute the app is live at `https://<your-account>.github.io/<repository-name>/`.
+
+## Sign-in
+
+The first Super Admin accounts are listed in `apps-script/Auth.gs` (`INITIAL_SUPER_ADMINS`). Each must set a new password at first sign-in.
