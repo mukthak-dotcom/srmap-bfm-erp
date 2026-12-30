@@ -6094,6 +6094,16 @@ function importMasterConfig(token, data) {
       if (!g) return;
       const css = Array.from(document.querySelectorAll('style')).map(st => st.textContent).join('\n')
         .split('\n').filter(l => /bfm-print/.test(l)).join('\n');
+      const sheetDoc = `<!DOCTYPE html><html><head><meta charset="utf-8"><title>BFM ${esc(g.memoNo || g.bfmNo)}</title><style>
+        @page { size: A4 portrait; margin: 12mm; } body { margin: 0; font-family: Calibri, Arial, sans-serif; } ${css}
+        </style></head><body>${bfmPrintTableHtml(bfmPrintModel(g))}<script>window.onload=function(){setTimeout(function(){window.print();},250);};<\/script></` + `body></` + `html>`;
+      // 1) a new window with just the print-out (works in the Google web app)
+      let w = null;
+      try { w = window.open('', '_blank'); } catch (e) { w = null; }
+      if (w && w.document) {
+        try { w.document.open(); w.document.write(sheetDoc); w.document.close(); return; } catch (e) { try { w.close(); } catch (x) { /* ignore */ } }
+      }
+      // 2) a hidden frame; 3) if printing is blocked here, fall back to the PDF
       let fr = document.getElementById('bfmPrintFrame');
       if (fr) fr.remove();
       fr = document.createElement('iframe');
@@ -6106,14 +6116,14 @@ function importMasterConfig(token, data) {
         @page { size: A4 portrait; margin: 12mm; } body { margin: 0; } ${css}
         </style></head><body>${bfmPrintTableHtml(bfmPrintModel(g))}</` + `body></` + `html>`);
       doc.close();
-      setTimeout(() => { try { fr.contentWindow.focus(); fr.contentWindow.print(); } catch (e) { showToast('Printing is blocked here. Use Download PDF instead.', 'error'); } }, 300);
+      setTimeout(() => {
+        try { fr.contentWindow.focus(); fr.contentWindow.print(); }
+        catch (e) { showToast('Printing is blocked on this page — downloading the PDF instead. Print it from your PDF viewer.', 'error'); downloadBfmPdf(); }
+      }, 300);
     }
 
-    function downloadBfmPdf() {
-      const g = STATE.printBfm;
-      if (!g) return;
-      setBusy('btnBfmPdf', true, 'Preparing…');
-      ensureLib('pdf').then(() => {
+    function buildBfmPdf(g) {
+      return ensureLib('pdf').then(() => {
         const doc = new window.jspdf.jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' });
         const model = bfmPrintModel(g);
         const body = model.map(row => row.map(c => {
@@ -6137,9 +6147,18 @@ function importMasterConfig(token, data) {
           styles: { font: 'helvetica', fontSize: 9, textColor: 20, lineColor: 0, lineWidth: 0.25, overflow: 'linebreak' },
           columnStyles: colStyles
         });
-        doc.save('BFM_' + (g.memoNo || g.bfmNo).replace(/[^A-Za-z0-9_-]+/g, '_') + '.pdf');
-        setBusy('btnBfmPdf', false);
-      }).catch(err => { setBusy('btnBfmPdf', false); showToast(err.message, 'error'); });
+        return doc;
+      });
+    }
+    function bfmPdfName(g) { return 'BFM_' + (g.memoNo || g.bfmNo).replace(/[^A-Za-z0-9_-]+/g, '_') + '.pdf'; }
+
+    function downloadBfmPdf() {
+      const g = STATE.printBfm;
+      if (!g) return;
+      setBusy('btnBfmPdf', true, 'Preparing…');
+      buildBfmPdf(g).then(doc => Promise.resolve(downloadBlob(doc.output('blob'), bfmPdfName(g))))
+        .then(() => setBusy('btnBfmPdf', false))
+        .catch(err => { setBusy('btnBfmPdf', false); showToast('PDF could not be created: ' + (err && err.message || err), 'error'); });
     }
 
     /** In-page confirmation with an optional reason (browser confirm boxes are blocked in some viewers). */
