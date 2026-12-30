@@ -13,7 +13,7 @@ const SHEET_TRACKER = 'Master_Tracker';
 const SHEET_PAYMENT_LOG = 'Payment_Log';
 const FINANCE_NOTIFY_EMAIL = ''; // Optional: e.g. 'finance@srmap.edu.in'
 const PROTECTED_SHEET_ALLOWED_EDITORS = []; // Optional: e.g. ['admin@srmap.edu.in']
-const INIT_CACHE_KEY = 'INIT_OK_V6';
+const INIT_CACHE_KEY = 'INIT_OK_V7';
 const SHEET_DELETED = 'Deleted_Bills';
 const DELETED_HEADERS = ['Deleted At', 'Deleted By', 'Reason', 'BFM No', 'Invoice No', 'Net Payable', 'Row Data (JSON)'];
 const CUSTOM_COL_START = 31; // Custom attribute columns start after AD (30)
@@ -191,7 +191,8 @@ function getCustomColumnMap_(tracker) {
 }
 
 function syncCustomColumns_(tracker) {
-  const customs = readAttributeRows_().filter(a => a.system !== 'Y');
+  // custom attributes, plus the built-in BFM Memo No which is also kept in a tagged column
+  const customs = readAttributeRows_().filter(a => a.system !== 'Y' || (a.sectionKey === 'PUR_MEMO_HEADER' && a.fieldKey === MEMO_NO_KEY));
   const map = getCustomColumnMap_(tracker);
   let lastCol = Math.max(tracker.getLastColumn(), TRACKER_HEADERS.length);
   customs.forEach(a => {
@@ -386,6 +387,75 @@ function derivePaymentStatus_(procStatus, amountPaid, payableAmt, existingStatus
   return 'Pending for payment';
 }
 
+/* ---------- BFM Memo No: running 7-digit sequence (0002501, 0002502, …) ---------- */
+const MEMO_NO_KEY = 'memoNo';
+const MEMO_SEQ_PROP = 'MEMO_SEQ_NEXT';
+const MEMO_SEQ_START = 2501;
+const MEMO_NO_DIGITS = 7;
+
+function formatMemoNo_(v) {
+  const s = String(v === null || v === undefined ? '' : v).trim();
+  return /^\d+$/.test(s) ? s.padStart(MEMO_NO_DIGITS, '0') : s;
+}
+function memoNoColumn_(tracker) {
+  let map = getCustomColumnMap_(tracker);
+  if (!map[MEMO_NO_KEY]) map = syncCustomColumns_(tracker);
+  return map[MEMO_NO_KEY] || 0;
+}
+/** Highest memo number already used in the tracker (0 if none). */
+function maxMemoNoUsed_(tracker) {
+  const col = getCustomColumnMap_(tracker)[MEMO_NO_KEY];
+  const last = tracker.getLastRow();
+  if (!col || last < 2) return 0;
+  return tracker.getRange(2, col, last - 1, 1).getValues()
+    .reduce((m, r) => Math.max(m, parseInt(String(r[0] || '').replace(/\D/g, ''), 10) || 0), 0);
+}
+/** The next memo number that will be issued (does not reserve it). */
+function peekNextMemoNo_(tracker) {
+  const prop = parseInt(PropertiesService.getScriptProperties().getProperty(MEMO_SEQ_PROP), 10) || MEMO_SEQ_START;
+  return Math.max(prop, maxMemoNoUsed_(tracker) + 1);
+}
+/** Reserves and returns the next memo number. Call while holding the script lock. */
+function issueMemoNo_(tracker) {
+  const n = peekNextMemoNo_(tracker);
+  PropertiesService.getScriptProperties().setProperty(MEMO_SEQ_PROP, String(n + 1));
+  return formatMemoNo_(n);
+}
+function writeMemoNo_(tracker, startRow, numRows, memoNo) {
+  const col = memoNoColumn_(tracker);
+  if (!col || !memoNo) return;
+  const block = [];
+  for (let i = 0; i < numRows; i++) block.push([memoNo]);
+  tracker.getRange(startRow, col, numRows, 1).setNumberFormat('@').setValues(block);
+}
+
+/** Admin: see or change the next BFM Memo No. */
+function getMemoNoSequence(token) {
+  requirePermission_(token, 'ADMIN_ATTRIBUTES');
+  ensureSheetsInitialized_();
+  const tracker = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEET_TRACKER);
+  const used = maxMemoNoUsed_(tracker);
+  return { next: formatMemoNo_(peekNextMemoNo_(tracker)), lastUsed: used ? formatMemoNo_(used) : '', start: formatMemoNo_(MEMO_SEQ_START) };
+}
+function setMemoNoSequence(token, next) {
+  const user = requirePermission_(token, 'ADMIN_ATTRIBUTES');
+  const n = parseInt(String(next || '').replace(/\D/g, ''), 10);
+  if (!n || n < 1 || n > 9999999) throw new Error('Enter a number between 1 and 9999999.');
+  const lock = LockService.getScriptLock();
+  lock.waitLock(30000);
+  try {
+    ensureSheetsInitialized_();
+    const tracker = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEET_TRACKER);
+    const used = maxMemoNoUsed_(tracker);
+    if (n <= used) throw new Error('Memo No ' + formatMemoNo_(used) + ' is already used. The next number must be higher.');
+    PropertiesService.getScriptProperties().setProperty(MEMO_SEQ_PROP, String(n));
+    audit_(user.email, 'MEMO_SEQUENCE_SET', 'BFM Memo No', 'Next number: ' + formatMemoNo_(n));
+    return { next: formatMemoNo_(n) };
+  } finally {
+    lock.releaseLock();
+  }
+}
+
 function generateNextBfmNumber_(trackerSheet, bfmDateStr) {
   const dateObj = bfmDateStr ? new Date(bfmDateStr) : new Date();
   const validDate = isNaN(dateObj.getTime()) ? new Date() : dateObj;
@@ -448,6 +518,7 @@ function submitMemoInternal_(user, payload, opts) {
     if (validItems.length === 0) throw new Error('At least one bill / invoice row is required.');
 
     const bfmNo = generateNextBfmNumber_(tracker, bfmDate);
+    const memoNo = issueMemoNo_(tracker);
     const rowsToAppend = [];
 
     validItems.forEach((it, i) => {
@@ -468,11 +539,12 @@ function submitMemoInternal_(user, payload, opts) {
 
     const startRow = tracker.getLastRow() + 1;
     tracker.getRange(startRow, 1, rowsToAppend.length, TRACKER_HEADERS.length).setValues(rowsToAppend);
+    writeMemoNo_(tracker, startRow, rowsToAppend.length, memoNo);
     writeCustomValues_(tracker, startRow, rowsToAppend.length, ['PUR_MEMO_HEADER'], payload.custom);
     validItems.forEach((it, i) => writeCustomValues_(tracker, startRow + i, 1, ['PUR_LINE_ITEMS'], it.custom));
 
     const totalNet = rowsToAppend.reduce((s, r) => s + parseAmt_(r[19]), 0);
-    audit_(user.email, opts.silent ? 'BFM_IMPORTED' : 'BFM_SUBMITTED', bfmNo, supplierName + ' | ' + rowsToAppend.length + ' invoice(s) | Net ₹' + totalNet.toFixed(2));
+    audit_(user.email, opts.silent ? 'BFM_IMPORTED' : 'BFM_SUBMITTED', bfmNo, 'Memo No ' + memoNo + ' | ' + supplierName + ' | ' + rowsToAppend.length + ' invoice(s) | Net ₹' + totalNet.toFixed(2));
 
     if (FINANCE_NOTIFY_EMAIL && !opts.silent) {
       try {
@@ -481,7 +553,7 @@ function submitMemoInternal_(user, payload, opts) {
           subject: 'New BFM Submitted: ' + bfmNo + ' (' + supplierName + ')',
           body:
             'A new Bill Forwarding Memo has been submitted.\n\n' +
-            'BFM No: ' + bfmNo + '\nBFM Date: ' + bfmDate + '\nSubmitted By: ' + submittedBy + ' (' + user.email + ')\n' +
+            'BFM No: ' + bfmNo + '\nBFM Memo No: ' + memoNo + '\nBFM Date: ' + bfmDate + '\nSubmitted By: ' + submittedBy + ' (' + user.email + ')\n' +
             'School / Unit: ' + school + '\nIndenting Dept: ' + indentingDept + '\nBudget Dept: ' + budgetDept + '\n' +
             'Budget Ref No: ' + (budgetRefNo || '-') + '\nSupplier: ' + supplierName + '\n' +
             'Invoices Count: ' + rowsToAppend.length + '\nTotal Net Payable: ₹' + totalNet.toFixed(2) + '\n\n' +
@@ -492,7 +564,7 @@ function submitMemoInternal_(user, payload, opts) {
       }
     }
 
-    return { success: true, bfmNo: bfmNo, bfmDate: bfmDate, rowCount: rowsToAppend.length, startRow: startRow };
+    return { success: true, bfmNo: bfmNo, memoNo: memoNo, bfmDate: bfmDate, rowCount: rowsToAppend.length, startRow: startRow };
   } finally {
     lock.releaseLock();
   }
@@ -564,6 +636,7 @@ function searchBillsForWorkflow(token, query, procFilter, payFilter) {
     if (pFilt && procStatus !== pFilt) return;
     if (payFilt && paymentStatus !== payFilt) return;
 
+    const memoNo = customMap[MEMO_NO_KEY] ? formatMemoNo_(r[customMap[MEMO_NO_KEY] - 1]) : '';
     const custom = {};
     activeCustom.forEach(a => {
       const v = r[customMap[a.fieldKey] - 1];
@@ -571,7 +644,7 @@ function searchBillsForWorkflow(token, query, procFilter, payFilter) {
     });
 
     const bill = {
-      rowRef: rowRef, bfmNo: bfmNo, bfmDate: formatDateIso_(r[1]), submittedBy: String(r[2] || '').trim(),
+      rowRef: rowRef, bfmNo: bfmNo, memoNo: memoNo, bfmDate: formatDateIso_(r[1]), submittedBy: String(r[2] || '').trim(),
       indentingDept: String(r[3] || '').trim(), budgetDept: String(r[4] || '').trim(), budgetRefNo: String(r[5] || '').trim(),
       school: String(r[6] || '').trim(), category: String(r[7] || '').trim(), supplierName: String(r[8] || '').trim(),
       supplierGstin: String(r[9] || '').trim(), poNo: String(r[10] || '').trim(), poDate: formatDateIso_(r[11]),
@@ -1242,6 +1315,9 @@ function updateBfm(token, bfmNo, payload) {
         return r;
       });
       tracker.getRange(start, 1, newRows.length, TRACKER_HEADERS.length).setValues(newRows);
+      const memoCol = getCustomColumnMap_(tracker)[MEMO_NO_KEY];
+      const memoNo = memoCol ? formatMemoNo_(tracker.getRange(rows[0].rowRef, memoCol).getValue()) : '';
+      if (memoNo) writeMemoNo_(tracker, start, newRows.length, memoNo);
       added.forEach((x, i) => {
         writeCustomValues_(tracker, start + i, 1, ['PUR_MEMO_HEADER'], payload.custom);
         writeCustomValues_(tracker, start + i, 1, ['PUR_LINE_ITEMS'], x.it.custom);

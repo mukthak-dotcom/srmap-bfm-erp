@@ -8,6 +8,13 @@
 - The same three options are in the **New / Edit Attribute** window, for new and existing attributes.
 - In **Purchase ▸ BFM Register**, each user can show or hide the mapped columns with **☰ Columns** (remembered per user on that computer).
 
+## BFM Memo No and BFM print-out
+
+- **BFM Memo No** (Purchase Memo Entry ▸ Memo Header): a built-in, read-only attribute that is generated automatically when a BFM is submitted — a 7-digit running number starting at **0002501** (0002501, 0002502, …). Admins can see the last number used and set the next one in Attribute Configuration ▸ BFM Memo No ▸ Edit.
+- After **Submit BFM Memo**, a summary window opens with all details of the new BFM and a **🖨 Print / PDF** button. The print-out follows the SRM AP *Bill Forwarding Memo* format (BFM Number, Date, PO / invoice table, Advance Adjusted, Net Payable, amount in words, Nature of Order, Payment Type, Category, School / Unit, Budget Dept, Remarks, Prepared / Verified / Approved by).
+- **Print** opens the printer window; **Download PDF** saves an A4 PDF. Every BFM in the BFM Register also has a **Print** button.
+- New memo-header attributes used by the print-out: **PO / WO Value**, **PO / WO Description**, **Nature of Order** and **Payment Type** (with the master dropdowns *Nature of Order* and *Payment Types*). They can be renamed, edited or made mandatory like any other attribute.
+
 `demo.html` is the old browser-only demo (data stays in each person's browser). Use it for training only — users created there cannot sign in on other computers.
 
 # SRM AP Payment Process ERP — BFM Portal

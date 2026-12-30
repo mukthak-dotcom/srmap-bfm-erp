@@ -9,7 +9,7 @@
 const SHEET_ATTR = 'Attribute_Config';
 const SHEET_DD_LISTS = 'Dropdown_Lists';
 const SHEET_DD_ITEMS = 'Dropdown_Items';
-const CONFIG_CACHE_KEY = 'CFG_BUNDLE_V2';
+const CONFIG_CACHE_KEY = 'CFG_BUNDLE_V3';
 
 const ATTR_HEADERS = [
   'Attr ID', 'Module', 'Sub-Module', 'Section', 'Section Key', 'Field Key', 'Label', 'Type',
@@ -18,10 +18,19 @@ const ATTR_HEADERS = [
   'In BFM Register', 'Allow Import', 'Allow Export'
 ];
 
+/** Custom attributes added once for the BFM print-out. */
+const PRINT_ATTRS_FLAG = 'PRINT_ATTRS_V1';
+const PRINT_ATTRS = [
+  { k: 'cf_po_value', l: 'PO / WO Value', t: 'currency', p: 'Total order value' },
+  { k: 'cf_po_description', l: 'PO / WO Description', t: 'textarea', p: 'What was ordered' },
+  { k: 'cf_nature_of_order', l: 'Nature of Order', t: 'select', d: 'LST_NATURE_OF_ORDER' },
+  { k: 'cf_payment_type', l: 'Payment Type', t: 'select', d: 'LST_PAYMENT_TYPES' }
+];
+
 /** Sections whose attributes can be shown as BFM Register columns. */
 const REGISTER_SECTIONS = ['PUR_MEMO_HEADER', 'PUR_LINE_ITEMS', 'PROC_UPDATE', 'PAY_HEADER'];
 /** Shown in the BFM Register until the admin changes the mapping. */
-const DEFAULT_REGISTER_ATTRS = ['PUR_MEMO_HEADER.bfmDate', 'PUR_MEMO_HEADER.school', 'PUR_MEMO_HEADER.indentingDept',
+const DEFAULT_REGISTER_ATTRS = ['PUR_MEMO_HEADER.memoNo', 'PUR_MEMO_HEADER.bfmDate', 'PUR_MEMO_HEADER.school', 'PUR_MEMO_HEADER.indentingDept',
   'PUR_MEMO_HEADER.supplierName', 'PUR_LINE_ITEMS.netPayable', 'PROC_UPDATE.procStatus', 'PAY_HEADER.paymentStatus'];
 /** Calculated BFM Register columns (not attributes). */
 const REGISTER_COMPUTED = [
@@ -98,12 +107,18 @@ const DEFAULT_DROPDOWN_LISTS = [
     values: () => CATEGORIES.map(v => ({ value: v, parent: '' })) },
   { id: 'LST_PROC_STATUSES', name: 'Bill Processing Statuses', description: 'Finance bill processing stages. Built-in stages drive the payment logic and cannot be renamed or deleted.',
     values: () => PROC_STATUSES.map(v => ({ value: v, parent: '' })) },
+  { id: 'LST_NATURE_OF_ORDER', name: 'Nature of Order', description: 'Nature of the purchase / work order (printed on the BFM)',
+    values: () => ['Supply', 'Service', 'Works', 'AMC', 'Consultancy', 'Rental / Lease'].map(v => ({ value: v, parent: '' })) },
+  { id: 'LST_PAYMENT_TYPES', name: 'Payment Types', description: 'Type of payment requested in the BFM (printed on the BFM)',
+    values: () => ['Advance', 'Part Payment', 'Running Bill', 'Final Payment', 'Full Payment', 'Retention Release'].map(v => ({ value: v, parent: '' })) },
   { id: 'LST_PAY_STATUSES', name: 'Payment Statuses', description: 'Payment stages. Built-in stages drive the payment logic and cannot be renamed or deleted.',
     values: () => PAYMENT_STATUSES.map(v => ({ value: v, parent: '' })) }
 ];
 
 // s=section, k=field key, l=label, t=type, p=placeholder, r=required, c=core (cannot hide/delete/make optional), d=dropdown list
 const SYSTEM_ATTRIBUTES = [
+  { s: 'PUR_MEMO_HEADER', k: 'memoNo', l: 'BFM Memo No', t: 'readonly', c: 1, first: 1,
+    h: 'Auto-generated when the BFM is submitted (sequence starts at 0002501).' },
   { s: 'PUR_MEMO_HEADER', k: 'bfmDate', l: 'BFM Date', t: 'date', r: 1, c: 1 },
   { s: 'PUR_MEMO_HEADER', k: 'submittedBy', l: 'Submitted By', t: 'text', p: 'Name of indenter / buyer', r: 1, c: 1 },
   { s: 'PUR_MEMO_HEADER', k: 'school', l: 'School / Unit', t: 'select', r: 1, c: 1, d: 'LST_SCHOOLS' },
@@ -217,12 +232,29 @@ function ensureConfigSheets_(ss) {
     maxPos[sa.s] = (maxPos[sa.s] || 0) + 1;
     rows.push(attrToRow_({
       id: id, module: sec.module, subModule: sec.subModule, section: sec.section, sectionKey: sa.s,
-      fieldKey: sa.k, label: sa.l, type: sa.t, placeholder: sa.p || '', helpText: '',
-      required: sa.r ? 'Y' : 'N', visible: 'Y', position: maxPos[sa.s], listId: sa.d || '',
+      fieldKey: sa.k, label: sa.l, type: sa.t, placeholder: sa.p || '', helpText: sa.h || '',
+      required: sa.r ? 'Y' : 'N', visible: 'Y', position: sa.first ? 0 : maxPos[sa.s], listId: sa.d || '',
       system: 'Y', core: sa.c ? 'Y' : 'N', status: 'Active', updatedAt: now, updatedBy: 'system',
       parentKey: sa.pk || '', showWhen: ''
     }));
   });
+  // One-time: attributes printed on the BFM print-out (admins may edit or delete them afterwards)
+  const props = PropertiesService.getScriptProperties();
+  if (!props.getProperty(PRINT_ATTRS_FLAG)) {
+    const sec = sectionByKey_('PUR_MEMO_HEADER');
+    PRINT_ATTRS.forEach(pa => {
+      const id = 'PUR_MEMO_HEADER.' + pa.k;
+      if (haveIds[id]) return;
+      maxPos[sec.key] = (maxPos[sec.key] || 0) + 1;
+      rows.push(attrToRow_({
+        id: id, module: sec.module, subModule: sec.subModule, section: sec.section, sectionKey: sec.key,
+        fieldKey: pa.k, label: pa.l, type: pa.t, placeholder: pa.p || '', helpText: '',
+        required: 'N', visible: 'Y', position: maxPos[sec.key], listId: pa.d || '',
+        system: 'N', core: 'N', status: 'Active', updatedAt: now, updatedBy: 'system', parentKey: '', showWhen: ''
+      }));
+    });
+    props.setProperty(PRINT_ATTRS_FLAG, '1');
+  }
   if (rows.length) {
     attrSh.getRange(attrSh.getLastRow() + 1, 1, rows.length, ATTR_HEADERS.length).setValues(rows);
     changed = true;

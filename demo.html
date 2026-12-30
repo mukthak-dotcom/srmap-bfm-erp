@@ -61,7 +61,7 @@ window.DEMO_SERVER = (function () {
     setValue(x) { return this.setValues([[x]]); }
     clearContent() { for (let i = 0; i < this.nr; i++) for (let j = 0; j < this.nc; j++) this.sh.set(this.r + i, this.c + j, ''); return this; }
     clearDataValidations() { return this; } setDataValidation() { return this; }
-    setFontWeight() { return this; } setBackground() { return this; } setFontColor() { return this; }
+    setFontWeight() { return this; } setBackground() { return this; } setFontColor() { return this; } setNumberFormat() { return this; }
     createTextFinder(t) { const rg = this; let whole = false; const tf = { matchEntireCell(b) { whole = b; return tf; }, matchCase() { return tf; },
       replaceAllWith(n) { let c = 0; for (let i = 0; i < rg.nr; i++) for (let j = 0; j < rg.nc; j++) { const v = rg.sh.get(rg.r + i, rg.c + j); if (whole ? v === t : String(v).includes(t)) { rg.sh.set(rg.r + i, rg.c + j, whole ? n : String(v).split(t).join(n)); c++; } } return c; } }; return tf; }
   }
@@ -144,7 +144,7 @@ const SHEET_TRACKER = 'Master_Tracker';
 const SHEET_PAYMENT_LOG = 'Payment_Log';
 const FINANCE_NOTIFY_EMAIL = ''; // Optional: e.g. 'finance@srmap.edu.in'
 const PROTECTED_SHEET_ALLOWED_EDITORS = []; // Optional: e.g. ['admin@srmap.edu.in']
-const INIT_CACHE_KEY = 'INIT_OK_V6';
+const INIT_CACHE_KEY = 'INIT_OK_V7';
 const SHEET_DELETED = 'Deleted_Bills';
 const DELETED_HEADERS = ['Deleted At', 'Deleted By', 'Reason', 'BFM No', 'Invoice No', 'Net Payable', 'Row Data (JSON)'];
 const CUSTOM_COL_START = 31; // Custom attribute columns start after AD (30)
@@ -322,7 +322,8 @@ function getCustomColumnMap_(tracker) {
 }
 
 function syncCustomColumns_(tracker) {
-  const customs = readAttributeRows_().filter(a => a.system !== 'Y');
+  // custom attributes, plus the built-in BFM Memo No which is also kept in a tagged column
+  const customs = readAttributeRows_().filter(a => a.system !== 'Y' || (a.sectionKey === 'PUR_MEMO_HEADER' && a.fieldKey === MEMO_NO_KEY));
   const map = getCustomColumnMap_(tracker);
   let lastCol = Math.max(tracker.getLastColumn(), TRACKER_HEADERS.length);
   customs.forEach(a => {
@@ -517,6 +518,75 @@ function derivePaymentStatus_(procStatus, amountPaid, payableAmt, existingStatus
   return 'Pending for payment';
 }
 
+/* ---------- BFM Memo No: running 7-digit sequence (0002501, 0002502, …) ---------- */
+const MEMO_NO_KEY = 'memoNo';
+const MEMO_SEQ_PROP = 'MEMO_SEQ_NEXT';
+const MEMO_SEQ_START = 2501;
+const MEMO_NO_DIGITS = 7;
+
+function formatMemoNo_(v) {
+  const s = String(v === null || v === undefined ? '' : v).trim();
+  return /^\d+$/.test(s) ? s.padStart(MEMO_NO_DIGITS, '0') : s;
+}
+function memoNoColumn_(tracker) {
+  let map = getCustomColumnMap_(tracker);
+  if (!map[MEMO_NO_KEY]) map = syncCustomColumns_(tracker);
+  return map[MEMO_NO_KEY] || 0;
+}
+/** Highest memo number already used in the tracker (0 if none). */
+function maxMemoNoUsed_(tracker) {
+  const col = getCustomColumnMap_(tracker)[MEMO_NO_KEY];
+  const last = tracker.getLastRow();
+  if (!col || last < 2) return 0;
+  return tracker.getRange(2, col, last - 1, 1).getValues()
+    .reduce((m, r) => Math.max(m, parseInt(String(r[0] || '').replace(/\D/g, ''), 10) || 0), 0);
+}
+/** The next memo number that will be issued (does not reserve it). */
+function peekNextMemoNo_(tracker) {
+  const prop = parseInt(PropertiesService.getScriptProperties().getProperty(MEMO_SEQ_PROP), 10) || MEMO_SEQ_START;
+  return Math.max(prop, maxMemoNoUsed_(tracker) + 1);
+}
+/** Reserves and returns the next memo number. Call while holding the script lock. */
+function issueMemoNo_(tracker) {
+  const n = peekNextMemoNo_(tracker);
+  PropertiesService.getScriptProperties().setProperty(MEMO_SEQ_PROP, String(n + 1));
+  return formatMemoNo_(n);
+}
+function writeMemoNo_(tracker, startRow, numRows, memoNo) {
+  const col = memoNoColumn_(tracker);
+  if (!col || !memoNo) return;
+  const block = [];
+  for (let i = 0; i < numRows; i++) block.push([memoNo]);
+  tracker.getRange(startRow, col, numRows, 1).setNumberFormat('@').setValues(block);
+}
+
+/** Admin: see or change the next BFM Memo No. */
+function getMemoNoSequence(token) {
+  requirePermission_(token, 'ADMIN_ATTRIBUTES');
+  ensureSheetsInitialized_();
+  const tracker = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEET_TRACKER);
+  const used = maxMemoNoUsed_(tracker);
+  return { next: formatMemoNo_(peekNextMemoNo_(tracker)), lastUsed: used ? formatMemoNo_(used) : '', start: formatMemoNo_(MEMO_SEQ_START) };
+}
+function setMemoNoSequence(token, next) {
+  const user = requirePermission_(token, 'ADMIN_ATTRIBUTES');
+  const n = parseInt(String(next || '').replace(/\D/g, ''), 10);
+  if (!n || n < 1 || n > 9999999) throw new Error('Enter a number between 1 and 9999999.');
+  const lock = LockService.getScriptLock();
+  lock.waitLock(30000);
+  try {
+    ensureSheetsInitialized_();
+    const tracker = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEET_TRACKER);
+    const used = maxMemoNoUsed_(tracker);
+    if (n <= used) throw new Error('Memo No ' + formatMemoNo_(used) + ' is already used. The next number must be higher.');
+    PropertiesService.getScriptProperties().setProperty(MEMO_SEQ_PROP, String(n));
+    audit_(user.email, 'MEMO_SEQUENCE_SET', 'BFM Memo No', 'Next number: ' + formatMemoNo_(n));
+    return { next: formatMemoNo_(n) };
+  } finally {
+    lock.releaseLock();
+  }
+}
+
 function generateNextBfmNumber_(trackerSheet, bfmDateStr) {
   const dateObj = bfmDateStr ? new Date(bfmDateStr) : new Date();
   const validDate = isNaN(dateObj.getTime()) ? new Date() : dateObj;
@@ -579,6 +649,7 @@ function submitMemoInternal_(user, payload, opts) {
     if (validItems.length === 0) throw new Error('At least one bill / invoice row is required.');
 
     const bfmNo = generateNextBfmNumber_(tracker, bfmDate);
+    const memoNo = issueMemoNo_(tracker);
     const rowsToAppend = [];
 
     validItems.forEach((it, i) => {
@@ -599,11 +670,12 @@ function submitMemoInternal_(user, payload, opts) {
 
     const startRow = tracker.getLastRow() + 1;
     tracker.getRange(startRow, 1, rowsToAppend.length, TRACKER_HEADERS.length).setValues(rowsToAppend);
+    writeMemoNo_(tracker, startRow, rowsToAppend.length, memoNo);
     writeCustomValues_(tracker, startRow, rowsToAppend.length, ['PUR_MEMO_HEADER'], payload.custom);
     validItems.forEach((it, i) => writeCustomValues_(tracker, startRow + i, 1, ['PUR_LINE_ITEMS'], it.custom));
 
     const totalNet = rowsToAppend.reduce((s, r) => s + parseAmt_(r[19]), 0);
-    audit_(user.email, opts.silent ? 'BFM_IMPORTED' : 'BFM_SUBMITTED', bfmNo, supplierName + ' | ' + rowsToAppend.length + ' invoice(s) | Net ₹' + totalNet.toFixed(2));
+    audit_(user.email, opts.silent ? 'BFM_IMPORTED' : 'BFM_SUBMITTED', bfmNo, 'Memo No ' + memoNo + ' | ' + supplierName + ' | ' + rowsToAppend.length + ' invoice(s) | Net ₹' + totalNet.toFixed(2));
 
     if (FINANCE_NOTIFY_EMAIL && !opts.silent) {
       try {
@@ -612,7 +684,7 @@ function submitMemoInternal_(user, payload, opts) {
           subject: 'New BFM Submitted: ' + bfmNo + ' (' + supplierName + ')',
           body:
             'A new Bill Forwarding Memo has been submitted.\n\n' +
-            'BFM No: ' + bfmNo + '\nBFM Date: ' + bfmDate + '\nSubmitted By: ' + submittedBy + ' (' + user.email + ')\n' +
+            'BFM No: ' + bfmNo + '\nBFM Memo No: ' + memoNo + '\nBFM Date: ' + bfmDate + '\nSubmitted By: ' + submittedBy + ' (' + user.email + ')\n' +
             'School / Unit: ' + school + '\nIndenting Dept: ' + indentingDept + '\nBudget Dept: ' + budgetDept + '\n' +
             'Budget Ref No: ' + (budgetRefNo || '-') + '\nSupplier: ' + supplierName + '\n' +
             'Invoices Count: ' + rowsToAppend.length + '\nTotal Net Payable: ₹' + totalNet.toFixed(2) + '\n\n' +
@@ -623,7 +695,7 @@ function submitMemoInternal_(user, payload, opts) {
       }
     }
 
-    return { success: true, bfmNo: bfmNo, bfmDate: bfmDate, rowCount: rowsToAppend.length, startRow: startRow };
+    return { success: true, bfmNo: bfmNo, memoNo: memoNo, bfmDate: bfmDate, rowCount: rowsToAppend.length, startRow: startRow };
   } finally {
     lock.releaseLock();
   }
@@ -695,6 +767,7 @@ function searchBillsForWorkflow(token, query, procFilter, payFilter) {
     if (pFilt && procStatus !== pFilt) return;
     if (payFilt && paymentStatus !== payFilt) return;
 
+    const memoNo = customMap[MEMO_NO_KEY] ? formatMemoNo_(r[customMap[MEMO_NO_KEY] - 1]) : '';
     const custom = {};
     activeCustom.forEach(a => {
       const v = r[customMap[a.fieldKey] - 1];
@@ -702,7 +775,7 @@ function searchBillsForWorkflow(token, query, procFilter, payFilter) {
     });
 
     const bill = {
-      rowRef: rowRef, bfmNo: bfmNo, bfmDate: formatDateIso_(r[1]), submittedBy: String(r[2] || '').trim(),
+      rowRef: rowRef, bfmNo: bfmNo, memoNo: memoNo, bfmDate: formatDateIso_(r[1]), submittedBy: String(r[2] || '').trim(),
       indentingDept: String(r[3] || '').trim(), budgetDept: String(r[4] || '').trim(), budgetRefNo: String(r[5] || '').trim(),
       school: String(r[6] || '').trim(), category: String(r[7] || '').trim(), supplierName: String(r[8] || '').trim(),
       supplierGstin: String(r[9] || '').trim(), poNo: String(r[10] || '').trim(), poDate: formatDateIso_(r[11]),
@@ -1373,6 +1446,9 @@ function updateBfm(token, bfmNo, payload) {
         return r;
       });
       tracker.getRange(start, 1, newRows.length, TRACKER_HEADERS.length).setValues(newRows);
+      const memoCol = getCustomColumnMap_(tracker)[MEMO_NO_KEY];
+      const memoNo = memoCol ? formatMemoNo_(tracker.getRange(rows[0].rowRef, memoCol).getValue()) : '';
+      if (memoNo) writeMemoNo_(tracker, start, newRows.length, memoNo);
       added.forEach((x, i) => {
         writeCustomValues_(tracker, start + i, 1, ['PUR_MEMO_HEADER'], payload.custom);
         writeCustomValues_(tracker, start + i, 1, ['PUR_LINE_ITEMS'], x.it.custom);
@@ -2501,7 +2577,7 @@ function setupSuperAdmin() {
 const SHEET_ATTR = 'Attribute_Config';
 const SHEET_DD_LISTS = 'Dropdown_Lists';
 const SHEET_DD_ITEMS = 'Dropdown_Items';
-const CONFIG_CACHE_KEY = 'CFG_BUNDLE_V2';
+const CONFIG_CACHE_KEY = 'CFG_BUNDLE_V3';
 
 const ATTR_HEADERS = [
   'Attr ID', 'Module', 'Sub-Module', 'Section', 'Section Key', 'Field Key', 'Label', 'Type',
@@ -2510,10 +2586,19 @@ const ATTR_HEADERS = [
   'In BFM Register', 'Allow Import', 'Allow Export'
 ];
 
+/** Custom attributes added once for the BFM print-out. */
+const PRINT_ATTRS_FLAG = 'PRINT_ATTRS_V1';
+const PRINT_ATTRS = [
+  { k: 'cf_po_value', l: 'PO / WO Value', t: 'currency', p: 'Total order value' },
+  { k: 'cf_po_description', l: 'PO / WO Description', t: 'textarea', p: 'What was ordered' },
+  { k: 'cf_nature_of_order', l: 'Nature of Order', t: 'select', d: 'LST_NATURE_OF_ORDER' },
+  { k: 'cf_payment_type', l: 'Payment Type', t: 'select', d: 'LST_PAYMENT_TYPES' }
+];
+
 /** Sections whose attributes can be shown as BFM Register columns. */
 const REGISTER_SECTIONS = ['PUR_MEMO_HEADER', 'PUR_LINE_ITEMS', 'PROC_UPDATE', 'PAY_HEADER'];
 /** Shown in the BFM Register until the admin changes the mapping. */
-const DEFAULT_REGISTER_ATTRS = ['PUR_MEMO_HEADER.bfmDate', 'PUR_MEMO_HEADER.school', 'PUR_MEMO_HEADER.indentingDept',
+const DEFAULT_REGISTER_ATTRS = ['PUR_MEMO_HEADER.memoNo', 'PUR_MEMO_HEADER.bfmDate', 'PUR_MEMO_HEADER.school', 'PUR_MEMO_HEADER.indentingDept',
   'PUR_MEMO_HEADER.supplierName', 'PUR_LINE_ITEMS.netPayable', 'PROC_UPDATE.procStatus', 'PAY_HEADER.paymentStatus'];
 /** Calculated BFM Register columns (not attributes). */
 const REGISTER_COMPUTED = [
@@ -2590,12 +2675,18 @@ const DEFAULT_DROPDOWN_LISTS = [
     values: () => CATEGORIES.map(v => ({ value: v, parent: '' })) },
   { id: 'LST_PROC_STATUSES', name: 'Bill Processing Statuses', description: 'Finance bill processing stages. Built-in stages drive the payment logic and cannot be renamed or deleted.',
     values: () => PROC_STATUSES.map(v => ({ value: v, parent: '' })) },
+  { id: 'LST_NATURE_OF_ORDER', name: 'Nature of Order', description: 'Nature of the purchase / work order (printed on the BFM)',
+    values: () => ['Supply', 'Service', 'Works', 'AMC', 'Consultancy', 'Rental / Lease'].map(v => ({ value: v, parent: '' })) },
+  { id: 'LST_PAYMENT_TYPES', name: 'Payment Types', description: 'Type of payment requested in the BFM (printed on the BFM)',
+    values: () => ['Advance', 'Part Payment', 'Running Bill', 'Final Payment', 'Full Payment', 'Retention Release'].map(v => ({ value: v, parent: '' })) },
   { id: 'LST_PAY_STATUSES', name: 'Payment Statuses', description: 'Payment stages. Built-in stages drive the payment logic and cannot be renamed or deleted.',
     values: () => PAYMENT_STATUSES.map(v => ({ value: v, parent: '' })) }
 ];
 
 // s=section, k=field key, l=label, t=type, p=placeholder, r=required, c=core (cannot hide/delete/make optional), d=dropdown list
 const SYSTEM_ATTRIBUTES = [
+  { s: 'PUR_MEMO_HEADER', k: 'memoNo', l: 'BFM Memo No', t: 'readonly', c: 1, first: 1,
+    h: 'Auto-generated when the BFM is submitted (sequence starts at 0002501).' },
   { s: 'PUR_MEMO_HEADER', k: 'bfmDate', l: 'BFM Date', t: 'date', r: 1, c: 1 },
   { s: 'PUR_MEMO_HEADER', k: 'submittedBy', l: 'Submitted By', t: 'text', p: 'Name of indenter / buyer', r: 1, c: 1 },
   { s: 'PUR_MEMO_HEADER', k: 'school', l: 'School / Unit', t: 'select', r: 1, c: 1, d: 'LST_SCHOOLS' },
@@ -2709,12 +2800,29 @@ function ensureConfigSheets_(ss) {
     maxPos[sa.s] = (maxPos[sa.s] || 0) + 1;
     rows.push(attrToRow_({
       id: id, module: sec.module, subModule: sec.subModule, section: sec.section, sectionKey: sa.s,
-      fieldKey: sa.k, label: sa.l, type: sa.t, placeholder: sa.p || '', helpText: '',
-      required: sa.r ? 'Y' : 'N', visible: 'Y', position: maxPos[sa.s], listId: sa.d || '',
+      fieldKey: sa.k, label: sa.l, type: sa.t, placeholder: sa.p || '', helpText: sa.h || '',
+      required: sa.r ? 'Y' : 'N', visible: 'Y', position: sa.first ? 0 : maxPos[sa.s], listId: sa.d || '',
       system: 'Y', core: sa.c ? 'Y' : 'N', status: 'Active', updatedAt: now, updatedBy: 'system',
       parentKey: sa.pk || '', showWhen: ''
     }));
   });
+  // One-time: attributes printed on the BFM print-out (admins may edit or delete them afterwards)
+  const props = PropertiesService.getScriptProperties();
+  if (!props.getProperty(PRINT_ATTRS_FLAG)) {
+    const sec = sectionByKey_('PUR_MEMO_HEADER');
+    PRINT_ATTRS.forEach(pa => {
+      const id = 'PUR_MEMO_HEADER.' + pa.k;
+      if (haveIds[id]) return;
+      maxPos[sec.key] = (maxPos[sec.key] || 0) + 1;
+      rows.push(attrToRow_({
+        id: id, module: sec.module, subModule: sec.subModule, section: sec.section, sectionKey: sec.key,
+        fieldKey: pa.k, label: pa.l, type: pa.t, placeholder: pa.p || '', helpText: '',
+        required: 'N', visible: 'Y', position: maxPos[sec.key], listId: pa.d || '',
+        system: 'N', core: 'N', status: 'Active', updatedAt: now, updatedBy: 'system', parentKey: '', showWhen: ''
+      }));
+    });
+    props.setProperty(PRINT_ATTRS_FLAG, '1');
+  }
   if (rows.length) {
     attrSh.getRange(attrSh.getLastRow() + 1, 1, rows.length, ATTR_HEADERS.length).setValues(rows);
     changed = true;
@@ -3474,7 +3582,7 @@ function importMasterConfig(token, data) {
 }
 
 
-  const __API = {getInitialConfig, syncSheetHeadersNow, uploadAttachment, submitMemo, searchBillsForWorkflow, updatePurchaseBill, updateBillProcessing, updatePaymentAndUtr, importModuleData, getDashboardData, deleteBillRow, deleteBfm, updateBfm, saveBfmPayment, deleteBfmPayment, getAuditLog, login, getSession, logout, changePassword, requestPasswordReset, resetPasswordWithOtp, listUsers, saveUser, setUserStatus, adminResetPassword, unlockUser, forceLogoutUser, listRoles, saveRole, deleteRole, getAttributeAdminData, saveAttribute, saveRegisterMapping, deleteAttribute, saveAttributeOrder, getDropdownAdminData, saveDropdownList, deleteDropdownList, saveDropdownItem, importDropdownItems, deleteDropdownItem, saveDropdownItemOrder, exportMasterConfig, importMasterConfig};
+  const __API = {getInitialConfig, syncSheetHeadersNow, uploadAttachment, getMemoNoSequence, setMemoNoSequence, submitMemo, searchBillsForWorkflow, updatePurchaseBill, updateBillProcessing, updatePaymentAndUtr, importModuleData, getDashboardData, deleteBillRow, deleteBfm, updateBfm, saveBfmPayment, deleteBfmPayment, getAuditLog, login, getSession, logout, changePassword, requestPasswordReset, resetPasswordWithOtp, listUsers, saveUser, setUserStatus, adminResetPassword, unlockUser, forceLogoutUser, listRoles, saveRole, deleteRole, getAttributeAdminData, saveAttribute, saveRegisterMapping, deleteAttribute, saveAttributeOrder, getDropdownAdminData, saveDropdownList, deleteDropdownList, saveDropdownItem, importDropdownItems, deleteDropdownItem, saveDropdownItemOrder, exportMasterConfig, importMasterConfig};
   /* ---------- Demo seed: users, a sample custom attribute, ~30 memos across six months ---------- */
   // Sample role accounts get random passwords: a Super Admin can reset them under Users & Access to try each role.
   const randomPw = () => 'Tmp#' + uuid().replace(/-/g, '').slice(0, 10) + 'a9';
@@ -3712,6 +3820,17 @@ function importMasterConfig(token, data) {
     .modal.narrow { max-width: 560px; }
     .modal h2 { margin-top: 0; color: var(--primary); font-size: 16px; }
 
+    .success-banner { background: #ecfdf5; border: 1px solid #6ee7b7; color: #065f46; border-radius: 8px; padding: 10px 12px; font-size: 13px; margin: 6px 0 4px; }
+    .print-sheet-wrap { background: #e2e8f0; padding: 16px; border-radius: 8px; overflow: auto; max-height: 68vh; }
+    .print-sheet { background: #fff; width: 190mm; min-height: 120mm; margin: 0 auto; padding: 8mm 10mm; box-shadow: 0 4px 18px rgba(15,23,42,.18); box-sizing: content-box; }
+    table.bfm-print { width: 100%; border-collapse: collapse; table-layout: fixed; font-family: Calibri, Arial, sans-serif; font-size: 10pt; color: #000; }
+    table.bfm-print td { border: 1px solid #000; padding: 3px 5px; vertical-align: middle; word-wrap: break-word; white-space: pre-wrap; background: #fff; }
+    table.bfm-print td.b { font-weight: 700; }
+    table.bfm-print td.c { text-align: center; }
+    table.bfm-print td.r { text-align: right; }
+    table.bfm-print td.fill { background: #f2f2f2; }
+    table.bfm-print td.gap { height: 6px; padding: 0; }
+    table.bfm-print td.sig { height: 64px; vertical-align: bottom; text-align: center; }
     .summary-strip { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; background: var(--surface-alt); border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; margin: 12px 0; font-size: 12.5px; }
     .summary-strip div strong { display: block; font-size: 11px; color: var(--muted); text-transform: uppercase; }
     .prev-tranche-banner { background: #f0f9ff; border: 1px solid #bae6fd; border-radius: 8px; padding: 10px 12px; margin-bottom: 12px; font-size: 12.5px; color: #0c4a6e; }
@@ -3959,6 +4078,7 @@ function importMasterConfig(token, data) {
           </div>
           <h2>Memo Header &amp; Supplier / PO Details</h2>
           <div class="grid-4" id="sec-PUR_MEMO_HEADER">
+            <div class="field" data-attr="memoNo"><label for="memoNoDisplay">BFM Memo No</label><input type="text" id="memoNoDisplay" readonly placeholder="Auto-generated on submit" /></div>
             <div class="field" data-attr="bfmDate"><label for="bfmDate">BFM Date</label><input type="date" id="bfmDate" /></div>
             <div class="field" data-attr="submittedBy"><label for="submittedBy">Submitted By</label><input type="text" id="submittedBy" /></div>
             <div class="field" data-attr="school"><label for="schoolSelect">School / Unit</label><select id="schoolSelect"></select></div>
@@ -4517,6 +4637,12 @@ function importMasterConfig(token, data) {
         <div class="field" id="amSectionWrap"><label for="amSection">Section</label><select id="amSection" onchange="onAttrSectionChange()"></select></div>
         <div class="field"><label for="amPlaceholder">Placeholder</label><input type="text" id="amPlaceholder" /></div>
         <div class="field" style="grid-column: span 2;"><label for="amHelp">Help text</label><input type="text" id="amHelp" /></div>
+        <div class="field hidden" id="amMemoSeqWrap" style="grid-column: span 2;">
+          <label for="amMemoNext">Next BFM Memo No to issue</label>
+          <div style="display:flex;gap:8px;"><input type="text" id="amMemoNext" inputmode="numeric" maxlength="7" style="max-width:160px;" />
+            <button type="button" class="btn btn-secondary btn-sm" onclick="saveMemoSequence()">Set next number</button></div>
+          <span class="help muted" id="amMemoInfo" style="font-size:11.5px;"></span>
+        </div>
         <div class="field" id="amParentWrap"><label for="amParent">Main attribute (makes this a sub-attribute)</label>
           <select id="amParent" onchange="onAttrParentChange()"></select></div>
         <div class="field" id="amShowWhenWrap"><label for="amShowWhen">Show only when main attribute is</label>
@@ -4579,6 +4705,20 @@ function importMasterConfig(token, data) {
         <div class="actions" id="bvActions"></div></div>
       <div id="bvBody"></div>
       <div class="btn-row"><button type="button" class="btn btn-secondary" onclick="closeModal('bfmViewModal')">Close</button></div>
+    </div>
+  </div>
+
+  <!-- BFM print preview -->
+  <div id="bfmPrintModal" class="modal-backdrop">
+    <div class="modal" style="max-width:900px;">
+      <div class="card-head" style="border:none;margin-bottom:6px;"><h2 id="bpTitle" style="margin:0;">BFM print-out</h2>
+        <div class="actions">
+          <button type="button" class="btn btn-secondary btn-sm" onclick="printBfmSheet()">🖨 Print</button>
+          <button type="button" class="btn btn-primary btn-sm" id="btnBfmPdf" onclick="downloadBfmPdf()">⬇ Download PDF</button>
+        </div></div>
+      <div class="print-sheet-wrap"><div class="print-sheet" id="bpSheet"></div></div>
+      <div class="btn-row"><button type="button" class="btn btn-secondary" onclick="closeModal('bfmPrintModal')">Close</button>
+        <span class="muted" style="font-size:12px;">Print opens your printer window — choose "Save as PDF" there too if you prefer. Download PDF saves an A4 file.</span></div>
     </div>
   </div>
 
@@ -5445,9 +5585,10 @@ function importMasterConfig(token, data) {
       setBusy('btnSubmitMemo', true, 'Submitting…');
       api('submitMemo', payload).then(res => {
         setBusy('btnSubmitMemo', false);
-        showToast('Submitted ' + res.bfmNo + ' (' + res.rowCount + ' invoice row(s)).', 'success');
+        showToast('Submitted ' + res.bfmNo + (res.memoNo ? ' · Memo No ' + res.memoNo : '') + ' (' + res.rowCount + ' invoice row(s)).', 'success');
         STATE.purRows = null; STATE.dash = {};
         resetPurchaseForm(false);
+        showSubmittedBfm(res);
         if (can('PROC_VIEW')) loadWorkflowList('proc');
         if (can('PAY_VIEW')) loadWorkflowList('pay');
       }).catch(err => { setBusy('btnSubmitMemo', false); showToast(err.message, 'error'); });
@@ -5455,7 +5596,7 @@ function importMasterConfig(token, data) {
 
     function resetPurchaseForm(clearAll = true) {
       const header = document.getElementById('sec-PUR_MEMO_HEADER');
-      ['indentingDeptInput', 'budgetRefNo', 'supplierName', 'supplierGstin', 'poNo', 'poDate', 'purchaseRemarks']
+      ['memoNoDisplay', 'indentingDeptInput', 'budgetRefNo', 'supplierName', 'supplierGstin', 'poNo', 'poDate', 'purchaseRemarks']
         .forEach(id => { const el = document.getElementById(id); if (el) el.value = ''; });
       fillCustom(header, {});
       document.getElementById('bfmDate').valueAsDate = new Date();
@@ -5492,7 +5633,8 @@ function importMasterConfig(token, data) {
         gstAmount: r.gstAmount, advanceAdj: r.advanceAdj, custom: r.custom, paid: r.amountPaid
       }));
       STATE.editingBfm = bfmNo;
-      document.getElementById('editBannerBfm').textContent = bfmNo;
+      document.getElementById('editBannerBfm').textContent = bfmNo + (h.memoNo ? ' · Memo No ' + h.memoNo : '');
+      document.getElementById('memoNoDisplay').value = h.memoNo || '';
       document.getElementById('editBanner').classList.remove('hidden');
       const btn = document.getElementById('btnSubmitMemo');
       btn.textContent = 'Save Changes to ' + bfmNo; btn.dataset.label = btn.textContent;
@@ -5515,7 +5657,7 @@ function importMasterConfig(token, data) {
         const h = g.rows[0];
         const sum = f => Math.round(g.rows.reduce((s, r) => s + (Number(r[f]) || 0), 0) * 100) / 100;
         return Object.assign(g, {
-          bfmDate: h.bfmDate, school: h.school, indentingDept: h.indentingDept, budgetDept: h.budgetDept, supplierName: h.supplierName,
+          memoNo: h.memoNo || '', bfmDate: h.bfmDate, school: h.school, indentingDept: h.indentingDept, budgetDept: h.budgetDept, supplierName: h.supplierName,
           category: h.category, poNo: h.poNo, net: sum('netPayable'), paid: sum('amountPaid'), balance: sum('balanceDue'),
           procStatuses: Array.from(new Set(g.rows.map(r => r.procStatus))), payStatus: bfmPayStatus(g.rows), txns: bfmTxns(g.rows)
         });
@@ -5575,7 +5717,7 @@ function importMasterConfig(token, data) {
 
     function bfmMatches(g, q) {
       if (!q) return true;
-      const hay = [g.bfmNo, g.bfmDate, g.school, g.indentingDept, g.budgetDept, g.supplierName, g.category, g.poNo]
+      const hay = [g.bfmNo, g.memoNo, g.bfmDate, g.school, g.indentingDept, g.budgetDept, g.supplierName, g.category, g.poNo]
         .concat(...g.rows.map(r => [r.invoiceNo, r.erpJvNo, r.submittedBy, r.budgetRefNo, r.supplierGstin, r.paymentRefSummary].concat(Object.values(r.custom || {}))))
         .join(' ').toLowerCase();
       return hay.indexOf(q) !== -1;
@@ -5695,6 +5837,7 @@ function importMasterConfig(token, data) {
           ${cols.map(c => `<td class="${c.num ? 'num' : ''}">${c.html(g)}</td>`).join('')}
           <td class="actions">
             <button class="btn btn-secondary btn-xs" data-b="${esc(g.bfmNo)}" onclick="openBfmView(this.dataset.b)">View</button>
+            <button class="btn btn-secondary btn-xs" data-b="${esc(g.bfmNo)}" onclick="openBfmPrint(this.dataset.b)" title="Print / PDF in the BFM format">Print</button>
             ${can('PURCHASE_EDIT') ? `<button class="btn btn-secondary btn-xs" data-b="${esc(g.bfmNo)}" onclick="startModifyBfm(this.dataset.b)">Modify</button>` : ''}
             ${can('PURCHASE_DELETE') ? `<button class="btn btn-danger btn-xs" data-b="${esc(g.bfmNo)}" onclick="deleteBfmUi(this.dataset.b)">Delete</button>` : ''}
           </td></tr>`;
@@ -5801,7 +5944,16 @@ function importMasterConfig(token, data) {
     }
 
     /** Full read-only view of a BFM: memo details, invoices, processing and every payment / UTR. */
-    function openBfmView(bfmNo) {
+    /** After a new BFM is submitted: load it and open its summary window with the print option. */
+    function showSubmittedBfm(res) {
+      api('searchBillsForWorkflow', res.bfmNo, '', '').then(rows => {
+        STATE.cachedBills = mergeCachedBills(STATE.cachedBills, (rows || []).filter(r => r.bfmNo === res.bfmNo));
+        openBfmView(res.bfmNo, { submitted: true });
+      }).catch(err => showToast(err.message, 'error'));
+    }
+
+    function openBfmView(bfmNo, opts) {
+      opts = opts || {};
       const g = groupBfms(mergeCachedBills(STATE.cachedBills, [])).find(x => x.bfmNo === bfmNo);
       if (!g) return;
       const h = g.rows[0];
@@ -5812,11 +5964,13 @@ function importMasterConfig(token, data) {
         return `<div><strong>${esc(a.label)}</strong>${shown}</div>`;
       }).join('');
       const lineCustom = attrsFor('PUR_LINE_ITEMS').filter(a => a.system !== 'Y' && a.visible !== 'N');
-      document.getElementById('bvTitle').textContent = bfmNo;
+      document.getElementById('bvTitle').textContent = bfmNo + (g.memoNo ? ' · Memo No ' + g.memoNo : '');
       document.getElementById('bvActions').innerHTML =
+        `<button class="btn btn-primary btn-sm" data-b="${esc(bfmNo)}" onclick="openBfmPrint(this.dataset.b)">🖨 Print / PDF</button>` +
         (can('PURCHASE_EDIT') ? `<button class="btn btn-secondary btn-sm" data-b="${esc(bfmNo)}" onclick="startModifyBfm(this.dataset.b)">Modify</button>` : '') +
         (can('PAY_UPDATE') && g.balance > 0 ? `<button class="btn btn-primary btn-sm" data-b="${esc(bfmNo)}" onclick="closeModal('bfmViewModal');openBfmPayModal(this.dataset.b)">+ Record Payment</button>` : '');
-      document.getElementById('bvBody').innerHTML = `
+      document.getElementById('bvBody').innerHTML = (opts.submitted ? `<div class="success-banner">✅ BFM submitted successfully — <strong>${esc(bfmNo)}</strong>${g.memoNo ? ', BFM Memo No <strong>' + esc(g.memoNo) + '</strong>' : ''}.
+          Check the details below and use <strong>🖨 Print / PDF</strong> to take the print-out.</div>` : '') + `
         <div class="summary-strip">
           <div><strong>Invoices</strong>${g.rows.length}</div><div><strong>Net Payable</strong>${fmtRs(g.net)}</div>
           <div><strong>Paid</strong>${fmtRs(g.paid)}</div><div><strong>Balance</strong>${fmtRs(g.balance)}</div>
@@ -5840,6 +5994,152 @@ function importMasterConfig(token, data) {
             <td class="alloc-list">${t.alloc.map(a => esc(a.invoiceNo) + ': ' + fmtRs(a.amount)).join('<br>')}</td><td>${esc(t.processedBy || '-')}</td><td>${esc(t.remarks || '')}</td></tr>`).join('')}</tbody></table></div>`
           : '<div class="muted">No payments recorded yet.</div>'}`;
       openModal('bfmViewModal');
+    }
+
+    /* =====================================================================
+     * BFM print-out (Bill Forwarding Memo format)
+     * ===================================================================== */
+    const PRINT_ORG = { name: 'SRM University AP - Amaravati', address: 'Neerukonda Village, Mangalagiri Mandal, Guntur Dist - 522502' };
+    // column widths in mm for the 11 grid columns (A4 portrait, 190 mm wide)
+    const PRINT_COLS = [10, 22, 18, 20, 20, 18, 24, 12, 12, 12, 22];
+
+    function amtPlain(n) {
+      return (Number(n) || 0).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+    }
+    function fmtDmy(iso) {
+      const m = String(iso || '').match(/^(\d{4})-(\d{2})-(\d{2})/);
+      return m ? m[3] + '-' + m[2] + '-' + m[1] : String(iso || '');
+    }
+    /** Amount in words, Indian system (lakh / crore). */
+    function rupeesInWords(amount) {
+      const ones = ['', 'One', 'Two', 'Three', 'Four', 'Five', 'Six', 'Seven', 'Eight', 'Nine', 'Ten', 'Eleven', 'Twelve', 'Thirteen',
+        'Fourteen', 'Fifteen', 'Sixteen', 'Seventeen', 'Eighteen', 'Nineteen'];
+      const tens = ['', '', 'Twenty', 'Thirty', 'Forty', 'Fifty', 'Sixty', 'Seventy', 'Eighty', 'Ninety'];
+      const two = n => n < 20 ? ones[n] : tens[Math.floor(n / 10)] + (n % 10 ? ' ' + ones[n % 10] : '');
+      const three = n => (n >= 100 ? ones[Math.floor(n / 100)] + ' Hundred' + (n % 100 ? ' ' : '') : '') + (n % 100 ? two(n % 100) : '');
+      const words = n => {
+        if (n === 0) return 'Zero';
+        const parts = [];
+        const crore = Math.floor(n / 10000000); n %= 10000000;
+        const lakh = Math.floor(n / 100000); n %= 100000;
+        const thousand = Math.floor(n / 1000); n %= 1000;
+        if (crore) parts.push(words(crore) + ' Crore');
+        if (lakh) parts.push(two(lakh) + ' Lakh');
+        if (thousand) parts.push(two(thousand) + ' Thousand');
+        if (n) parts.push(three(n));
+        return parts.join(' ');
+      };
+      const v = Math.round(Math.abs(Number(amount) || 0) * 100);
+      const rupees = Math.floor(v / 100), paise = v % 100;
+      return 'Rupees ' + words(rupees) + (paise ? ' and ' + two(paise) + ' Paise' : '') + ' Only';
+    }
+
+    /** The print-out as rows of cells: { t: text, cs: colspan, cls: 'b c r fill gap sig' }. */
+    function bfmPrintModel(g) {
+      const h = g.rows[0];
+      const cv = k => { const v = (h.custom || {})[k]; return v === undefined || v === null ? '' : String(v); };
+      const poValue = cv('cf_po_value');
+      const rows = [];
+      rows.push([{ t: PRINT_ORG.name, cs: 11, cls: 'b c' }]);
+      rows.push([{ t: PRINT_ORG.address, cs: 11, cls: 'b c' }]);
+      rows.push([{ t: 'Bill Forwarding Memo', cs: 11, cls: 'b c fill' }]);
+      rows.push([{ t: 'BFM Number: ' + (g.memoNo || g.bfmNo) + (g.memoNo ? '   (' + g.bfmNo + ')' : ''), cs: 7, cls: 'b' },
+        { t: 'Date: ' + fmtDmy(g.bfmDate), cs: 4, cls: 'b' }]);
+      rows.push([{ t: '', cs: 11, cls: 'gap' }]);
+      rows.push(['S.No', 'PO / WO Number', 'PO/WO Date', 'PO/WO Value', 'Invoice/PI Number', 'Invoice/PI Date', 'Supplier Name']
+        .map(t => ({ t: t, cs: 1, cls: 'b c fill' })).concat([{ t: 'PO/ WO Description', cs: 3, cls: 'b c fill' }, { t: 'Gross Total', cs: 1, cls: 'b c fill' }]));
+      g.rows.forEach((r, i) => rows.push([
+        { t: String(i + 1), cs: 1, cls: 'c' }, { t: h.poNo || '', cs: 1 }, { t: fmtDmy(h.poDate), cs: 1, cls: 'c' },
+        { t: poValue === '' ? '' : amtPlain(poValue), cs: 1, cls: 'r' }, { t: r.invoiceNo || '', cs: 1 }, { t: fmtDmy(r.invoiceDate), cs: 1, cls: 'c' },
+        { t: h.supplierName || '', cs: 1 }, { t: cv('cf_po_description'), cs: 3 }, { t: amtPlain(r.grossTotal), cs: 1, cls: 'r' }]));
+      const adv = g.rows.reduce((t, r) => t + (Number(r.advanceAdj) || 0), 0);
+      rows.push([{ t: 'Advance Adjusted Amount', cs: 10 }, { t: amtPlain(adv), cs: 1, cls: 'r' }]);
+      rows.push([{ t: 'Net Payable (Recommended)', cs: 10, cls: 'b' }, { t: amtPlain(g.net), cs: 1, cls: 'b r' }]);
+      rows.push([{ t: 'Rupees: ' + rupeesInWords(g.net).replace(/^Rupees /, ''), cs: 11, cls: 'b' }]);
+      const line = (no, label, value) => [{ t: String(no), cs: 1, cls: 'c' }, { t: label, cs: 4, cls: 'b' }, { t: value || '', cs: 6 }];
+      rows.push(line(2, 'Nature of Order:', cv('cf_nature_of_order')));
+      rows.push([{ t: '', cs: 11, cls: 'gap' }]);
+      rows.push(line(3, 'Payment Type:', cv('cf_payment_type')));
+      rows.push([{ t: '', cs: 11, cls: 'gap' }]);
+      rows.push(line(4, 'Category:', h.category));
+      rows.push([{ t: '', cs: 11, cls: 'gap' }]);
+      rows.push([{ t: '5', cs: 1, cls: 'c' }, { t: 'School/Unit:', cs: 1, cls: 'b' }, { t: h.school || '', cs: 3 },
+        { t: 'Budget Dept:', cs: 2, cls: 'b' }, { t: h.budgetDept || '', cs: 4 }]);
+      rows.push([{ t: '', cs: 11, cls: 'gap' }]);
+      rows.push([{ t: 'Remarks (Purchase):', cs: 2, cls: 'b', h: 18 }, { t: h.remarks || '', cs: 9, h: 18 }]);
+      rows.push([{ t: 'Prepared By', cs: 3, cls: 'b c' }, { t: 'Verified By', cs: 4, cls: 'b c' }, { t: 'Approved by', cs: 4, cls: 'b c' }]);
+      rows.push([{ t: (h.submittedBy ? h.submittedBy + '\n' : '') + 'Signature', cs: 3, cls: 'b sig' }, { t: 'Signature', cs: 4, cls: 'sig' },
+        { t: 'Head Procurement', cs: 4, cls: 'b sig' }]);
+      return rows;
+    }
+
+    function bfmPrintTableHtml(model) {
+      const tot = PRINT_COLS.reduce((a, b) => a + b, 0);
+      return `<table class="bfm-print"><colgroup>${PRINT_COLS.map(w => `<col style="width:${(w / tot * 100).toFixed(2)}%">`).join('')}</colgroup><tbody>` +
+        model.map(row => '<tr>' + row.map(c => `<td colspan="${c.cs}" class="${c.cls || ''}"${c.h ? ` style="height:${c.h * 3.78}px;vertical-align:top;"` : ''}>${esc(c.t)}</td>`).join('') + '</tr>').join('') +
+        '</tbody></table>';
+    }
+
+    function openBfmPrint(bfmNo) {
+      const g = groupBfms(mergeCachedBills(STATE.cachedBills, [])).find(x => x.bfmNo === bfmNo);
+      if (!g) return;
+      STATE.printBfm = g;
+      document.getElementById('bpTitle').textContent = 'BFM print-out — ' + (g.memoNo || g.bfmNo);
+      document.getElementById('bpSheet').innerHTML = bfmPrintTableHtml(bfmPrintModel(g));
+      openModal('bfmPrintModal');
+    }
+
+    function printBfmSheet() {
+      const g = STATE.printBfm;
+      if (!g) return;
+      const css = Array.from(document.querySelectorAll('style')).map(st => st.textContent).join('\n')
+        .split('\n').filter(l => /bfm-print/.test(l)).join('\n');
+      let fr = document.getElementById('bfmPrintFrame');
+      if (fr) fr.remove();
+      fr = document.createElement('iframe');
+      fr.id = 'bfmPrintFrame';
+      fr.style.cssText = 'position:fixed;right:0;bottom:0;width:0;height:0;border:0;';
+      document.body.appendChild(fr);
+      const doc = fr.contentWindow.document;
+      doc.open();
+      doc.write(`<!DOCTYPE html><html><head><meta charset="utf-8"><title>BFM ${esc(g.memoNo || g.bfmNo)}</title><style>
+        @page { size: A4 portrait; margin: 12mm; } body { margin: 0; } ${css}
+        </style></head><body>${bfmPrintTableHtml(bfmPrintModel(g))}</` + `body></` + `html>`);
+      doc.close();
+      setTimeout(() => { try { fr.contentWindow.focus(); fr.contentWindow.print(); } catch (e) { showToast('Printing is blocked here. Use Download PDF instead.', 'error'); } }, 300);
+    }
+
+    function downloadBfmPdf() {
+      const g = STATE.printBfm;
+      if (!g) return;
+      setBusy('btnBfmPdf', true, 'Preparing…');
+      ensureLib('pdf').then(() => {
+        const doc = new window.jspdf.jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' });
+        const model = bfmPrintModel(g);
+        const body = model.map(row => row.map(c => {
+          const cls = c.cls || '';
+          return {
+            content: c.t, colSpan: c.cs,
+            styles: {
+              fontStyle: /\bb\b/.test(cls) ? 'bold' : 'normal',
+              halign: /\bc\b|\bsig\b/.test(cls) ? 'center' : (/\br\b/.test(cls) ? 'right' : 'left'),
+              valign: /\bsig\b/.test(cls) ? 'bottom' : (c.h ? 'top' : 'middle'),
+              fillColor: /\bfill\b/.test(cls) ? [242, 242, 242] : [255, 255, 255],
+              minCellHeight: /\bgap\b/.test(cls) ? 2.2 : (/\bsig\b/.test(cls) ? 20 : (c.h || 0)),
+              cellPadding: /\bgap\b/.test(cls) ? 0 : 1.4
+            }
+          };
+        }));
+        const colStyles = {};
+        PRINT_COLS.forEach((w, i) => { colStyles[i] = { cellWidth: w }; });
+        doc.autoTable({
+          body: body, theme: 'grid', startY: 12, margin: { left: 10, right: 10 }, tableWidth: 190,
+          styles: { font: 'helvetica', fontSize: 9, textColor: 20, lineColor: 0, lineWidth: 0.25, overflow: 'linebreak' },
+          columnStyles: colStyles
+        });
+        doc.save('BFM_' + (g.memoNo || g.bfmNo).replace(/[^A-Za-z0-9_-]+/g, '_') + '.pdf');
+        setBusy('btnBfmPdf', false);
+      }).catch(err => { setBusy('btnBfmPdf', false); showToast(err.message, 'error'); });
     }
 
     /** In-page confirmation with an optional reason (browser confirm boxes are blocked in some viewers). */
@@ -6602,6 +6902,15 @@ function importMasterConfig(token, data) {
       document.getElementById('amAllowImport').checked = a ? a.allowImport !== 'N' : true;
       document.getElementById('amAllowExport').checked = a ? a.allowExport !== 'N' : true;
       document.getElementById('amAllowImport').dataset.locked = a && importLockedUi(a) ? '1' : '';
+      const isMemo = a && a.id === 'PUR_MEMO_HEADER.memoNo';
+      document.getElementById('amMemoSeqWrap').classList.toggle('hidden', !isMemo);
+      if (isMemo) {
+        document.getElementById('amMemoInfo').textContent = 'Loading…';
+        api('getMemoNoSequence').then(r => {
+          document.getElementById('amMemoNext').value = r.next;
+          document.getElementById('amMemoInfo').textContent = 'Seven digits, issued automatically to each new BFM. Last used: ' + (r.lastUsed || 'none yet') + '. The sequence started at ' + r.start + '.';
+        }).catch(err => { document.getElementById('amMemoInfo').textContent = err.message; });
+      }
       onAttrSectionChange();
       const notes = [];
       if (isCore) notes.push('⚠ This attribute is used by the workflow. If you hide it or make it optional, the system fills a default where it can (for example today\'s date, the signed-in user\'s name, or an automatic Invoice No) — check the screens after the change.');
@@ -6612,6 +6921,13 @@ function importMasterConfig(token, data) {
       onAttrTypeChange();
       onAttrParentChange();
       openModal('attrModal');
+    }
+
+    function saveMemoSequence() {
+      api('setMemoNoSequence', document.getElementById('amMemoNext').value.trim()).then(r => {
+        document.getElementById('amMemoNext').value = r.next;
+        showToast('The next BFM will get Memo No ' + r.next + '.', 'success');
+      }).catch(err => showToast(err.message, 'error'));
     }
 
     function saveAttrFromModal() {
@@ -7454,7 +7770,8 @@ function importMasterConfig(token, data) {
     function recordColumns(m) {
       const L = attrLabel;
       if (m === 'purchase') return [
-        { h: 'BFM No', f: b => b.bfmNo, c: 1 }, { a: 'PUR_MEMO_HEADER.bfmDate', h: L('PUR_MEMO_HEADER', 'bfmDate', 'BFM Date'), f: b => b.bfmDate, c: 1 },
+        { h: 'BFM No', f: b => b.bfmNo, c: 1 }, { a: 'PUR_MEMO_HEADER.memoNo', h: L('PUR_MEMO_HEADER', 'memoNo', 'BFM Memo No'), f: b => b.memoNo || '' },
+        { a: 'PUR_MEMO_HEADER.bfmDate', h: L('PUR_MEMO_HEADER', 'bfmDate', 'BFM Date'), f: b => b.bfmDate, c: 1 },
         { a: 'PUR_MEMO_HEADER.submittedBy', h: L('PUR_MEMO_HEADER', 'submittedBy', 'Submitted By'), f: b => b.submittedBy },
         { a: 'PUR_MEMO_HEADER.school', h: L('PUR_MEMO_HEADER', 'school', 'School / Unit'), f: b => b.school, c: 1 },
         { a: 'PUR_MEMO_HEADER.indentingDept', h: L('PUR_MEMO_HEADER', 'indentingDept', 'Indenting Dept'), f: b => b.indentingDept },

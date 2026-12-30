@@ -116,6 +116,17 @@
     .modal.narrow { max-width: 560px; }
     .modal h2 { margin-top: 0; color: var(--primary); font-size: 16px; }
 
+    .success-banner { background: #ecfdf5; border: 1px solid #6ee7b7; color: #065f46; border-radius: 8px; padding: 10px 12px; font-size: 13px; margin: 6px 0 4px; }
+    .print-sheet-wrap { background: #e2e8f0; padding: 16px; border-radius: 8px; overflow: auto; max-height: 68vh; }
+    .print-sheet { background: #fff; width: 190mm; min-height: 120mm; margin: 0 auto; padding: 8mm 10mm; box-shadow: 0 4px 18px rgba(15,23,42,.18); box-sizing: content-box; }
+    table.bfm-print { width: 100%; border-collapse: collapse; table-layout: fixed; font-family: Calibri, Arial, sans-serif; font-size: 10pt; color: #000; }
+    table.bfm-print td { border: 1px solid #000; padding: 3px 5px; vertical-align: middle; word-wrap: break-word; white-space: pre-wrap; background: #fff; }
+    table.bfm-print td.b { font-weight: 700; }
+    table.bfm-print td.c { text-align: center; }
+    table.bfm-print td.r { text-align: right; }
+    table.bfm-print td.fill { background: #f2f2f2; }
+    table.bfm-print td.gap { height: 6px; padding: 0; }
+    table.bfm-print td.sig { height: 64px; vertical-align: bottom; text-align: center; }
     .summary-strip { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; background: var(--surface-alt); border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; margin: 12px 0; font-size: 12.5px; }
     .summary-strip div strong { display: block; font-size: 11px; color: var(--muted); text-transform: uppercase; }
     .prev-tranche-banner { background: #f0f9ff; border: 1px solid #bae6fd; border-radius: 8px; padding: 10px 12px; margin-bottom: 12px; font-size: 12.5px; color: #0c4a6e; }
@@ -350,6 +361,7 @@
           </div>
           <h2>Memo Header &amp; Supplier / PO Details</h2>
           <div class="grid-4" id="sec-PUR_MEMO_HEADER">
+            <div class="field" data-attr="memoNo"><label for="memoNoDisplay">BFM Memo No</label><input type="text" id="memoNoDisplay" readonly placeholder="Auto-generated on submit" /></div>
             <div class="field" data-attr="bfmDate"><label for="bfmDate">BFM Date</label><input type="date" id="bfmDate" /></div>
             <div class="field" data-attr="submittedBy"><label for="submittedBy">Submitted By</label><input type="text" id="submittedBy" /></div>
             <div class="field" data-attr="school"><label for="schoolSelect">School / Unit</label><select id="schoolSelect"></select></div>
@@ -908,6 +920,12 @@
         <div class="field" id="amSectionWrap"><label for="amSection">Section</label><select id="amSection" onchange="onAttrSectionChange()"></select></div>
         <div class="field"><label for="amPlaceholder">Placeholder</label><input type="text" id="amPlaceholder" /></div>
         <div class="field" style="grid-column: span 2;"><label for="amHelp">Help text</label><input type="text" id="amHelp" /></div>
+        <div class="field hidden" id="amMemoSeqWrap" style="grid-column: span 2;">
+          <label for="amMemoNext">Next BFM Memo No to issue</label>
+          <div style="display:flex;gap:8px;"><input type="text" id="amMemoNext" inputmode="numeric" maxlength="7" style="max-width:160px;" />
+            <button type="button" class="btn btn-secondary btn-sm" onclick="saveMemoSequence()">Set next number</button></div>
+          <span class="help muted" id="amMemoInfo" style="font-size:11.5px;"></span>
+        </div>
         <div class="field" id="amParentWrap"><label for="amParent">Main attribute (makes this a sub-attribute)</label>
           <select id="amParent" onchange="onAttrParentChange()"></select></div>
         <div class="field" id="amShowWhenWrap"><label for="amShowWhen">Show only when main attribute is</label>
@@ -970,6 +988,20 @@
         <div class="actions" id="bvActions"></div></div>
       <div id="bvBody"></div>
       <div class="btn-row"><button type="button" class="btn btn-secondary" onclick="closeModal('bfmViewModal')">Close</button></div>
+    </div>
+  </div>
+
+  <!-- BFM print preview -->
+  <div id="bfmPrintModal" class="modal-backdrop">
+    <div class="modal" style="max-width:900px;">
+      <div class="card-head" style="border:none;margin-bottom:6px;"><h2 id="bpTitle" style="margin:0;">BFM print-out</h2>
+        <div class="actions">
+          <button type="button" class="btn btn-secondary btn-sm" onclick="printBfmSheet()">🖨 Print</button>
+          <button type="button" class="btn btn-primary btn-sm" id="btnBfmPdf" onclick="downloadBfmPdf()">⬇ Download PDF</button>
+        </div></div>
+      <div class="print-sheet-wrap"><div class="print-sheet" id="bpSheet"></div></div>
+      <div class="btn-row"><button type="button" class="btn btn-secondary" onclick="closeModal('bfmPrintModal')">Close</button>
+        <span class="muted" style="font-size:12px;">Print opens your printer window — choose "Save as PDF" there too if you prefer. Download PDF saves an A4 file.</span></div>
     </div>
   </div>
 
@@ -1829,9 +1861,10 @@
       setBusy('btnSubmitMemo', true, 'Submitting…');
       api('submitMemo', payload).then(res => {
         setBusy('btnSubmitMemo', false);
-        showToast('Submitted ' + res.bfmNo + ' (' + res.rowCount + ' invoice row(s)).', 'success');
+        showToast('Submitted ' + res.bfmNo + (res.memoNo ? ' · Memo No ' + res.memoNo : '') + ' (' + res.rowCount + ' invoice row(s)).', 'success');
         STATE.purRows = null; STATE.dash = {};
         resetPurchaseForm(false);
+        showSubmittedBfm(res);
         if (can('PROC_VIEW')) loadWorkflowList('proc');
         if (can('PAY_VIEW')) loadWorkflowList('pay');
       }).catch(err => { setBusy('btnSubmitMemo', false); showToast(err.message, 'error'); });
@@ -1839,7 +1872,7 @@
 
     function resetPurchaseForm(clearAll = true) {
       const header = document.getElementById('sec-PUR_MEMO_HEADER');
-      ['indentingDeptInput', 'budgetRefNo', 'supplierName', 'supplierGstin', 'poNo', 'poDate', 'purchaseRemarks']
+      ['memoNoDisplay', 'indentingDeptInput', 'budgetRefNo', 'supplierName', 'supplierGstin', 'poNo', 'poDate', 'purchaseRemarks']
         .forEach(id => { const el = document.getElementById(id); if (el) el.value = ''; });
       fillCustom(header, {});
       document.getElementById('bfmDate').valueAsDate = new Date();
@@ -1876,7 +1909,8 @@
         gstAmount: r.gstAmount, advanceAdj: r.advanceAdj, custom: r.custom, paid: r.amountPaid
       }));
       STATE.editingBfm = bfmNo;
-      document.getElementById('editBannerBfm').textContent = bfmNo;
+      document.getElementById('editBannerBfm').textContent = bfmNo + (h.memoNo ? ' · Memo No ' + h.memoNo : '');
+      document.getElementById('memoNoDisplay').value = h.memoNo || '';
       document.getElementById('editBanner').classList.remove('hidden');
       const btn = document.getElementById('btnSubmitMemo');
       btn.textContent = 'Save Changes to ' + bfmNo; btn.dataset.label = btn.textContent;
@@ -1899,7 +1933,7 @@
         const h = g.rows[0];
         const sum = f => Math.round(g.rows.reduce((s, r) => s + (Number(r[f]) || 0), 0) * 100) / 100;
         return Object.assign(g, {
-          bfmDate: h.bfmDate, school: h.school, indentingDept: h.indentingDept, budgetDept: h.budgetDept, supplierName: h.supplierName,
+          memoNo: h.memoNo || '', bfmDate: h.bfmDate, school: h.school, indentingDept: h.indentingDept, budgetDept: h.budgetDept, supplierName: h.supplierName,
           category: h.category, poNo: h.poNo, net: sum('netPayable'), paid: sum('amountPaid'), balance: sum('balanceDue'),
           procStatuses: Array.from(new Set(g.rows.map(r => r.procStatus))), payStatus: bfmPayStatus(g.rows), txns: bfmTxns(g.rows)
         });
@@ -1959,7 +1993,7 @@
 
     function bfmMatches(g, q) {
       if (!q) return true;
-      const hay = [g.bfmNo, g.bfmDate, g.school, g.indentingDept, g.budgetDept, g.supplierName, g.category, g.poNo]
+      const hay = [g.bfmNo, g.memoNo, g.bfmDate, g.school, g.indentingDept, g.budgetDept, g.supplierName, g.category, g.poNo]
         .concat(...g.rows.map(r => [r.invoiceNo, r.erpJvNo, r.submittedBy, r.budgetRefNo, r.supplierGstin, r.paymentRefSummary].concat(Object.values(r.custom || {}))))
         .join(' ').toLowerCase();
       return hay.indexOf(q) !== -1;
@@ -2079,6 +2113,7 @@
           ${cols.map(c => `<td class="${c.num ? 'num' : ''}">${c.html(g)}</td>`).join('')}
           <td class="actions">
             <button class="btn btn-secondary btn-xs" data-b="${esc(g.bfmNo)}" onclick="openBfmView(this.dataset.b)">View</button>
+            <button class="btn btn-secondary btn-xs" data-b="${esc(g.bfmNo)}" onclick="openBfmPrint(this.dataset.b)" title="Print / PDF in the BFM format">Print</button>
             ${can('PURCHASE_EDIT') ? `<button class="btn btn-secondary btn-xs" data-b="${esc(g.bfmNo)}" onclick="startModifyBfm(this.dataset.b)">Modify</button>` : ''}
             ${can('PURCHASE_DELETE') ? `<button class="btn btn-danger btn-xs" data-b="${esc(g.bfmNo)}" onclick="deleteBfmUi(this.dataset.b)">Delete</button>` : ''}
           </td></tr>`;
@@ -2185,7 +2220,16 @@
     }
 
     /** Full read-only view of a BFM: memo details, invoices, processing and every payment / UTR. */
-    function openBfmView(bfmNo) {
+    /** After a new BFM is submitted: load it and open its summary window with the print option. */
+    function showSubmittedBfm(res) {
+      api('searchBillsForWorkflow', res.bfmNo, '', '').then(rows => {
+        STATE.cachedBills = mergeCachedBills(STATE.cachedBills, (rows || []).filter(r => r.bfmNo === res.bfmNo));
+        openBfmView(res.bfmNo, { submitted: true });
+      }).catch(err => showToast(err.message, 'error'));
+    }
+
+    function openBfmView(bfmNo, opts) {
+      opts = opts || {};
       const g = groupBfms(mergeCachedBills(STATE.cachedBills, [])).find(x => x.bfmNo === bfmNo);
       if (!g) return;
       const h = g.rows[0];
@@ -2196,11 +2240,13 @@
         return `<div><strong>${esc(a.label)}</strong>${shown}</div>`;
       }).join('');
       const lineCustom = attrsFor('PUR_LINE_ITEMS').filter(a => a.system !== 'Y' && a.visible !== 'N');
-      document.getElementById('bvTitle').textContent = bfmNo;
+      document.getElementById('bvTitle').textContent = bfmNo + (g.memoNo ? ' · Memo No ' + g.memoNo : '');
       document.getElementById('bvActions').innerHTML =
+        `<button class="btn btn-primary btn-sm" data-b="${esc(bfmNo)}" onclick="openBfmPrint(this.dataset.b)">🖨 Print / PDF</button>` +
         (can('PURCHASE_EDIT') ? `<button class="btn btn-secondary btn-sm" data-b="${esc(bfmNo)}" onclick="startModifyBfm(this.dataset.b)">Modify</button>` : '') +
         (can('PAY_UPDATE') && g.balance > 0 ? `<button class="btn btn-primary btn-sm" data-b="${esc(bfmNo)}" onclick="closeModal('bfmViewModal');openBfmPayModal(this.dataset.b)">+ Record Payment</button>` : '');
-      document.getElementById('bvBody').innerHTML = `
+      document.getElementById('bvBody').innerHTML = (opts.submitted ? `<div class="success-banner">✅ BFM submitted successfully — <strong>${esc(bfmNo)}</strong>${g.memoNo ? ', BFM Memo No <strong>' + esc(g.memoNo) + '</strong>' : ''}.
+          Check the details below and use <strong>🖨 Print / PDF</strong> to take the print-out.</div>` : '') + `
         <div class="summary-strip">
           <div><strong>Invoices</strong>${g.rows.length}</div><div><strong>Net Payable</strong>${fmtRs(g.net)}</div>
           <div><strong>Paid</strong>${fmtRs(g.paid)}</div><div><strong>Balance</strong>${fmtRs(g.balance)}</div>
@@ -2224,6 +2270,152 @@
             <td class="alloc-list">${t.alloc.map(a => esc(a.invoiceNo) + ': ' + fmtRs(a.amount)).join('<br>')}</td><td>${esc(t.processedBy || '-')}</td><td>${esc(t.remarks || '')}</td></tr>`).join('')}</tbody></table></div>`
           : '<div class="muted">No payments recorded yet.</div>'}`;
       openModal('bfmViewModal');
+    }
+
+    /* =====================================================================
+     * BFM print-out (Bill Forwarding Memo format)
+     * ===================================================================== */
+    const PRINT_ORG = { name: 'SRM University AP - Amaravati', address: 'Neerukonda Village, Mangalagiri Mandal, Guntur Dist - 522502' };
+    // column widths in mm for the 11 grid columns (A4 portrait, 190 mm wide)
+    const PRINT_COLS = [10, 22, 18, 20, 20, 18, 24, 12, 12, 12, 22];
+
+    function amtPlain(n) {
+      return (Number(n) || 0).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+    }
+    function fmtDmy(iso) {
+      const m = String(iso || '').match(/^(\d{4})-(\d{2})-(\d{2})/);
+      return m ? m[3] + '-' + m[2] + '-' + m[1] : String(iso || '');
+    }
+    /** Amount in words, Indian system (lakh / crore). */
+    function rupeesInWords(amount) {
+      const ones = ['', 'One', 'Two', 'Three', 'Four', 'Five', 'Six', 'Seven', 'Eight', 'Nine', 'Ten', 'Eleven', 'Twelve', 'Thirteen',
+        'Fourteen', 'Fifteen', 'Sixteen', 'Seventeen', 'Eighteen', 'Nineteen'];
+      const tens = ['', '', 'Twenty', 'Thirty', 'Forty', 'Fifty', 'Sixty', 'Seventy', 'Eighty', 'Ninety'];
+      const two = n => n < 20 ? ones[n] : tens[Math.floor(n / 10)] + (n % 10 ? ' ' + ones[n % 10] : '');
+      const three = n => (n >= 100 ? ones[Math.floor(n / 100)] + ' Hundred' + (n % 100 ? ' ' : '') : '') + (n % 100 ? two(n % 100) : '');
+      const words = n => {
+        if (n === 0) return 'Zero';
+        const parts = [];
+        const crore = Math.floor(n / 10000000); n %= 10000000;
+        const lakh = Math.floor(n / 100000); n %= 100000;
+        const thousand = Math.floor(n / 1000); n %= 1000;
+        if (crore) parts.push(words(crore) + ' Crore');
+        if (lakh) parts.push(two(lakh) + ' Lakh');
+        if (thousand) parts.push(two(thousand) + ' Thousand');
+        if (n) parts.push(three(n));
+        return parts.join(' ');
+      };
+      const v = Math.round(Math.abs(Number(amount) || 0) * 100);
+      const rupees = Math.floor(v / 100), paise = v % 100;
+      return 'Rupees ' + words(rupees) + (paise ? ' and ' + two(paise) + ' Paise' : '') + ' Only';
+    }
+
+    /** The print-out as rows of cells: { t: text, cs: colspan, cls: 'b c r fill gap sig' }. */
+    function bfmPrintModel(g) {
+      const h = g.rows[0];
+      const cv = k => { const v = (h.custom || {})[k]; return v === undefined || v === null ? '' : String(v); };
+      const poValue = cv('cf_po_value');
+      const rows = [];
+      rows.push([{ t: PRINT_ORG.name, cs: 11, cls: 'b c' }]);
+      rows.push([{ t: PRINT_ORG.address, cs: 11, cls: 'b c' }]);
+      rows.push([{ t: 'Bill Forwarding Memo', cs: 11, cls: 'b c fill' }]);
+      rows.push([{ t: 'BFM Number: ' + (g.memoNo || g.bfmNo) + (g.memoNo ? '   (' + g.bfmNo + ')' : ''), cs: 7, cls: 'b' },
+        { t: 'Date: ' + fmtDmy(g.bfmDate), cs: 4, cls: 'b' }]);
+      rows.push([{ t: '', cs: 11, cls: 'gap' }]);
+      rows.push(['S.No', 'PO / WO Number', 'PO/WO Date', 'PO/WO Value', 'Invoice/PI Number', 'Invoice/PI Date', 'Supplier Name']
+        .map(t => ({ t: t, cs: 1, cls: 'b c fill' })).concat([{ t: 'PO/ WO Description', cs: 3, cls: 'b c fill' }, { t: 'Gross Total', cs: 1, cls: 'b c fill' }]));
+      g.rows.forEach((r, i) => rows.push([
+        { t: String(i + 1), cs: 1, cls: 'c' }, { t: h.poNo || '', cs: 1 }, { t: fmtDmy(h.poDate), cs: 1, cls: 'c' },
+        { t: poValue === '' ? '' : amtPlain(poValue), cs: 1, cls: 'r' }, { t: r.invoiceNo || '', cs: 1 }, { t: fmtDmy(r.invoiceDate), cs: 1, cls: 'c' },
+        { t: h.supplierName || '', cs: 1 }, { t: cv('cf_po_description'), cs: 3 }, { t: amtPlain(r.grossTotal), cs: 1, cls: 'r' }]));
+      const adv = g.rows.reduce((t, r) => t + (Number(r.advanceAdj) || 0), 0);
+      rows.push([{ t: 'Advance Adjusted Amount', cs: 10 }, { t: amtPlain(adv), cs: 1, cls: 'r' }]);
+      rows.push([{ t: 'Net Payable (Recommended)', cs: 10, cls: 'b' }, { t: amtPlain(g.net), cs: 1, cls: 'b r' }]);
+      rows.push([{ t: 'Rupees: ' + rupeesInWords(g.net).replace(/^Rupees /, ''), cs: 11, cls: 'b' }]);
+      const line = (no, label, value) => [{ t: String(no), cs: 1, cls: 'c' }, { t: label, cs: 4, cls: 'b' }, { t: value || '', cs: 6 }];
+      rows.push(line(2, 'Nature of Order:', cv('cf_nature_of_order')));
+      rows.push([{ t: '', cs: 11, cls: 'gap' }]);
+      rows.push(line(3, 'Payment Type:', cv('cf_payment_type')));
+      rows.push([{ t: '', cs: 11, cls: 'gap' }]);
+      rows.push(line(4, 'Category:', h.category));
+      rows.push([{ t: '', cs: 11, cls: 'gap' }]);
+      rows.push([{ t: '5', cs: 1, cls: 'c' }, { t: 'School/Unit:', cs: 1, cls: 'b' }, { t: h.school || '', cs: 3 },
+        { t: 'Budget Dept:', cs: 2, cls: 'b' }, { t: h.budgetDept || '', cs: 4 }]);
+      rows.push([{ t: '', cs: 11, cls: 'gap' }]);
+      rows.push([{ t: 'Remarks (Purchase):', cs: 2, cls: 'b', h: 18 }, { t: h.remarks || '', cs: 9, h: 18 }]);
+      rows.push([{ t: 'Prepared By', cs: 3, cls: 'b c' }, { t: 'Verified By', cs: 4, cls: 'b c' }, { t: 'Approved by', cs: 4, cls: 'b c' }]);
+      rows.push([{ t: (h.submittedBy ? h.submittedBy + '\n' : '') + 'Signature', cs: 3, cls: 'b sig' }, { t: 'Signature', cs: 4, cls: 'sig' },
+        { t: 'Head Procurement', cs: 4, cls: 'b sig' }]);
+      return rows;
+    }
+
+    function bfmPrintTableHtml(model) {
+      const tot = PRINT_COLS.reduce((a, b) => a + b, 0);
+      return `<table class="bfm-print"><colgroup>${PRINT_COLS.map(w => `<col style="width:${(w / tot * 100).toFixed(2)}%">`).join('')}</colgroup><tbody>` +
+        model.map(row => '<tr>' + row.map(c => `<td colspan="${c.cs}" class="${c.cls || ''}"${c.h ? ` style="height:${c.h * 3.78}px;vertical-align:top;"` : ''}>${esc(c.t)}</td>`).join('') + '</tr>').join('') +
+        '</tbody></table>';
+    }
+
+    function openBfmPrint(bfmNo) {
+      const g = groupBfms(mergeCachedBills(STATE.cachedBills, [])).find(x => x.bfmNo === bfmNo);
+      if (!g) return;
+      STATE.printBfm = g;
+      document.getElementById('bpTitle').textContent = 'BFM print-out — ' + (g.memoNo || g.bfmNo);
+      document.getElementById('bpSheet').innerHTML = bfmPrintTableHtml(bfmPrintModel(g));
+      openModal('bfmPrintModal');
+    }
+
+    function printBfmSheet() {
+      const g = STATE.printBfm;
+      if (!g) return;
+      const css = Array.from(document.querySelectorAll('style')).map(st => st.textContent).join('\n')
+        .split('\n').filter(l => /bfm-print/.test(l)).join('\n');
+      let fr = document.getElementById('bfmPrintFrame');
+      if (fr) fr.remove();
+      fr = document.createElement('iframe');
+      fr.id = 'bfmPrintFrame';
+      fr.style.cssText = 'position:fixed;right:0;bottom:0;width:0;height:0;border:0;';
+      document.body.appendChild(fr);
+      const doc = fr.contentWindow.document;
+      doc.open();
+      doc.write(`<!DOCTYPE html><html><head><meta charset="utf-8"><title>BFM ${esc(g.memoNo || g.bfmNo)}</title><style>
+        @page { size: A4 portrait; margin: 12mm; } body { margin: 0; } ${css}
+        </style></head><body>${bfmPrintTableHtml(bfmPrintModel(g))}</` + `body></` + `html>`);
+      doc.close();
+      setTimeout(() => { try { fr.contentWindow.focus(); fr.contentWindow.print(); } catch (e) { showToast('Printing is blocked here. Use Download PDF instead.', 'error'); } }, 300);
+    }
+
+    function downloadBfmPdf() {
+      const g = STATE.printBfm;
+      if (!g) return;
+      setBusy('btnBfmPdf', true, 'Preparing…');
+      ensureLib('pdf').then(() => {
+        const doc = new window.jspdf.jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' });
+        const model = bfmPrintModel(g);
+        const body = model.map(row => row.map(c => {
+          const cls = c.cls || '';
+          return {
+            content: c.t, colSpan: c.cs,
+            styles: {
+              fontStyle: /\bb\b/.test(cls) ? 'bold' : 'normal',
+              halign: /\bc\b|\bsig\b/.test(cls) ? 'center' : (/\br\b/.test(cls) ? 'right' : 'left'),
+              valign: /\bsig\b/.test(cls) ? 'bottom' : (c.h ? 'top' : 'middle'),
+              fillColor: /\bfill\b/.test(cls) ? [242, 242, 242] : [255, 255, 255],
+              minCellHeight: /\bgap\b/.test(cls) ? 2.2 : (/\bsig\b/.test(cls) ? 20 : (c.h || 0)),
+              cellPadding: /\bgap\b/.test(cls) ? 0 : 1.4
+            }
+          };
+        }));
+        const colStyles = {};
+        PRINT_COLS.forEach((w, i) => { colStyles[i] = { cellWidth: w }; });
+        doc.autoTable({
+          body: body, theme: 'grid', startY: 12, margin: { left: 10, right: 10 }, tableWidth: 190,
+          styles: { font: 'helvetica', fontSize: 9, textColor: 20, lineColor: 0, lineWidth: 0.25, overflow: 'linebreak' },
+          columnStyles: colStyles
+        });
+        doc.save('BFM_' + (g.memoNo || g.bfmNo).replace(/[^A-Za-z0-9_-]+/g, '_') + '.pdf');
+        setBusy('btnBfmPdf', false);
+      }).catch(err => { setBusy('btnBfmPdf', false); showToast(err.message, 'error'); });
     }
 
     /** In-page confirmation with an optional reason (browser confirm boxes are blocked in some viewers). */
@@ -2986,6 +3178,15 @@
       document.getElementById('amAllowImport').checked = a ? a.allowImport !== 'N' : true;
       document.getElementById('amAllowExport').checked = a ? a.allowExport !== 'N' : true;
       document.getElementById('amAllowImport').dataset.locked = a && importLockedUi(a) ? '1' : '';
+      const isMemo = a && a.id === 'PUR_MEMO_HEADER.memoNo';
+      document.getElementById('amMemoSeqWrap').classList.toggle('hidden', !isMemo);
+      if (isMemo) {
+        document.getElementById('amMemoInfo').textContent = 'Loading…';
+        api('getMemoNoSequence').then(r => {
+          document.getElementById('amMemoNext').value = r.next;
+          document.getElementById('amMemoInfo').textContent = 'Seven digits, issued automatically to each new BFM. Last used: ' + (r.lastUsed || 'none yet') + '. The sequence started at ' + r.start + '.';
+        }).catch(err => { document.getElementById('amMemoInfo').textContent = err.message; });
+      }
       onAttrSectionChange();
       const notes = [];
       if (isCore) notes.push('⚠ This attribute is used by the workflow. If you hide it or make it optional, the system fills a default where it can (for example today\'s date, the signed-in user\'s name, or an automatic Invoice No) — check the screens after the change.');
@@ -2996,6 +3197,13 @@
       onAttrTypeChange();
       onAttrParentChange();
       openModal('attrModal');
+    }
+
+    function saveMemoSequence() {
+      api('setMemoNoSequence', document.getElementById('amMemoNext').value.trim()).then(r => {
+        document.getElementById('amMemoNext').value = r.next;
+        showToast('The next BFM will get Memo No ' + r.next + '.', 'success');
+      }).catch(err => showToast(err.message, 'error'));
     }
 
     function saveAttrFromModal() {
@@ -3827,7 +4035,8 @@
     function recordColumns(m) {
       const L = attrLabel;
       if (m === 'purchase') return [
-        { h: 'BFM No', f: b => b.bfmNo, c: 1 }, { a: 'PUR_MEMO_HEADER.bfmDate', h: L('PUR_MEMO_HEADER', 'bfmDate', 'BFM Date'), f: b => b.bfmDate, c: 1 },
+        { h: 'BFM No', f: b => b.bfmNo, c: 1 }, { a: 'PUR_MEMO_HEADER.memoNo', h: L('PUR_MEMO_HEADER', 'memoNo', 'BFM Memo No'), f: b => b.memoNo || '' },
+        { a: 'PUR_MEMO_HEADER.bfmDate', h: L('PUR_MEMO_HEADER', 'bfmDate', 'BFM Date'), f: b => b.bfmDate, c: 1 },
         { a: 'PUR_MEMO_HEADER.submittedBy', h: L('PUR_MEMO_HEADER', 'submittedBy', 'Submitted By'), f: b => b.submittedBy },
         { a: 'PUR_MEMO_HEADER.school', h: L('PUR_MEMO_HEADER', 'school', 'School / Unit'), f: b => b.school, c: 1 },
         { a: 'PUR_MEMO_HEADER.indentingDept', h: L('PUR_MEMO_HEADER', 'indentingDept', 'Indenting Dept'), f: b => b.indentingDept },
