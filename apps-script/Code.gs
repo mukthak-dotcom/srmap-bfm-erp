@@ -13,7 +13,7 @@ const SHEET_TRACKER = 'Master_Tracker';
 const SHEET_PAYMENT_LOG = 'Payment_Log';
 const FINANCE_NOTIFY_EMAIL = ''; // Optional: e.g. 'finance@srmap.edu.in'
 const PROTECTED_SHEET_ALLOWED_EDITORS = []; // Optional: e.g. ['admin@srmap.edu.in']
-const INIT_CACHE_KEY = 'INIT_OK_V7';
+const INIT_CACHE_KEY = 'INIT_OK_V8';
 const SHEET_DELETED = 'Deleted_Bills';
 const DELETED_HEADERS = ['Deleted At', 'Deleted By', 'Reason', 'BFM No', 'Invoice No', 'Net Payable', 'Row Data (JSON)'];
 const CUSTOM_COL_START = 31; // Custom attribute columns start after AD (30)
@@ -76,6 +76,7 @@ function getInitialConfig(token) {
     attributes: bundle.attributes,
     lists: bundle.lists,
     register: bundle.register,
+    printConfig: readPrintConfig_(),
     lockedOptionKeys: LOCKED_OPTION_KEYS
   };
 }
@@ -1359,8 +1360,9 @@ function saveBfmPayment(token, p) {
     if (!rows.length) throw new Error('BFM ' + bfmNo + ' not found.');
     const utr = String(p.paymentRefNo || '').trim();
     const date = formatDateIso_(p.dateOfPayment);
-    if (!date) throw new Error('Date of Payment is required.');
-    if (!utr) throw new Error('Payment Ref / UTR No is required.');
+    const lbl = (k, fb) => { const at = getActiveAttributes_().find(x => x.sectionKey === 'PAY_TRANCHES' && x.fieldKey === k); return at ? at.label : fb; };
+    if (!date) throw new Error(lbl('dateOfPayment', 'Date of Payment') + ' is required.');
+    if (!utr) throw new Error(lbl('paymentRefNo', 'Payment Ref / UTR No') + ' is required.');
     const processedBy = String(p.processedBy || user.name || user.email).trim();
     const allocations = (Array.isArray(p.allocations) ? p.allocations : [])
       .map(a => ({ rowRef: Number(a.rowRef), amount: parseAmt_(a.amount) })).filter(a => a.amount > 0);

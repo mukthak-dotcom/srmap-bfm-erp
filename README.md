@@ -15,6 +15,11 @@
 - **Print** opens the printer window; **Download PDF** saves an A4 PDF. Every BFM in the BFM Register also has a **Print** button.
 - New memo-header attributes used by the print-out: **PO / WO Value**, **PO / WO Description**, **Nature of Order** and **Payment Type** (with the master dropdowns *Nature of Order* and *Payment Types*). They can be renamed, edited or made mandatory like any other attribute.
 
+## BFM Print Setup and built-in attribute labels
+
+- **Master Configuration ▸ BFM Print Setup**: edit the print-out / PDF format with a live preview — organisation name, address, title, number label (Memo No, BFM ID or both), date label and format, the invoice-table columns (heading, the attribute each value comes from, width, show / hide, order), totals lines, numbered detail lines, the two-value line, the remarks box, signature boxes (heading, bottom text, submitter name), footer note and font size. **Reset to default format** restores the original Bill Forwarding Memo layout. The setup is included in Configuration Transfer.
+- **Built-in attributes**: renaming a built-in attribute (or changing its placeholder, help text, mandatory or visible setting) now shows on every screen — Bill Processing queue and update window, BFM Payment Register, Record Payment window, BFM view and filters — not only on the BFM entry form. Payment date and Payment Ref / UTR are always mandatory because they identify a payment.
+
 `demo.html` is the old browser-only demo (data stays in each person's browser). Use it for training only — users created there cannot sign in on other computers.
 
 # SRM AP Payment Process ERP — BFM Portal

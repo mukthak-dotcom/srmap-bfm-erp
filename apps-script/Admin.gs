@@ -9,7 +9,7 @@
 const SHEET_ATTR = 'Attribute_Config';
 const SHEET_DD_LISTS = 'Dropdown_Lists';
 const SHEET_DD_ITEMS = 'Dropdown_Items';
-const CONFIG_CACHE_KEY = 'CFG_BUNDLE_V3';
+const CONFIG_CACHE_KEY = 'CFG_BUNDLE_V4';
 
 const ATTR_HEADERS = [
   'Attr ID', 'Module', 'Sub-Module', 'Section', 'Section Key', 'Field Key', 'Label', 'Type',
@@ -17,6 +17,8 @@ const ATTR_HEADERS = [
   'System', 'Core', 'Status', 'Updated At', 'Updated By', 'Parent Attribute', 'Show When',
   'In BFM Register', 'Allow Import', 'Allow Export'
 ];
+
+const FORCE_CORE_ATTRS = ['PAY_TRANCHES.dateOfPayment', 'PAY_TRANCHES.paymentRefNo'];
 
 /** Custom attributes added once for the BFM print-out. */
 const PRINT_ATTRS_FLAG = 'PRINT_ATTRS_V1';
@@ -164,8 +166,8 @@ const SYSTEM_ATTRIBUTES = [
   { s: 'PAY_HEADER', k: 'liveBalance', l: 'Live Balance Due', t: 'readonly' },
 
   { s: 'PAY_TRANCHES', k: 'trancheStatus', l: 'Tranche Status', t: 'readonly' },
-  { s: 'PAY_TRANCHES', k: 'dateOfPayment', l: 'Date of Payment', t: 'date' },
-  { s: 'PAY_TRANCHES', k: 'paymentRefNo', l: 'Payment Ref No', t: 'text', p: 'UTR / NEFT / Chq No' },
+  { s: 'PAY_TRANCHES', k: 'dateOfPayment', l: 'Date of Payment', t: 'date', r: 1, c: 1 },
+  { s: 'PAY_TRANCHES', k: 'paymentRefNo', l: 'Payment Ref No', t: 'text', p: 'UTR / NEFT / Chq No', r: 1, c: 1 },
   { s: 'PAY_TRANCHES', k: 'amountPaid', l: 'Amount Paid', t: 'number', c: 1 },
   { s: 'PAY_TRANCHES', k: 'processedBy', l: 'Processed By', t: 'text', p: 'Processor name' },
   { s: 'PAY_TRANCHES', k: 'remarks', l: 'Remarks', t: 'text', p: 'Optional note' }
@@ -219,6 +221,12 @@ function ensureConfigSheets_(ss) {
     const seed = SYSTEM_ATTRIBUTES.find(sa => sa.s + '.' + sa.k === a.id);
     if (seed && seed.d && !a.listId && a.status === 'Active' && a.type === 'select') {
       attrSh.getRange(a.row, 14).setValue(seed.d);
+      changed = true;
+    }
+    // migration: payment date and UTR identify a payment, so they are always mandatory
+    if (seed && seed.c && a.core !== 'Y' && FORCE_CORE_ATTRS.indexOf(a.id) !== -1) {
+      attrSh.getRange(a.row, 11).setValue('Y');
+      attrSh.getRange(a.row, 16).setValue('Y');
       changed = true;
     }
     haveIds[a.id] = true;
@@ -976,7 +984,7 @@ function exportMasterConfig(token) {
     sheets[def.name] = last > 1 ? sh.getRange(2, 1, last - 1, width).getValues().map(r => r.map(v => v instanceof Date ? v.toISOString() : v)) : [];
   });
   audit_(user.email, 'CONFIG_EXPORTED', '', Object.keys(sheets).map(k => k + ': ' + sheets[k].length).join(', '));
-  return { app: 'SRM AP Payment Process ERP', kind: 'master-configuration', version: 1, exportedAt: new Date().toISOString(), exportedBy: user.email, sheets: sheets, registerComputed: registerComputedEnabled_() };
+  return { app: 'SRM AP Payment Process ERP', kind: 'master-configuration', version: 1, exportedAt: new Date().toISOString(), exportedBy: user.email, sheets: sheets, registerComputed: registerComputedEnabled_(), printConfig: readPrintConfig_() };
 }
 
 function importMasterConfig(token, data) {
@@ -1000,6 +1008,9 @@ function importMasterConfig(token, data) {
       if (clean.length) sh.getRange(2, 1, clean.length, width).setValues(clean);
       counts.push(def.name + ': ' + clean.length);
     });
+    if (data.printConfig && typeof data.printConfig === 'object') {
+      PropertiesService.getScriptProperties().setProperty(PRINT_CONFIG_PROP, JSON.stringify(sanitizePrintConfig_(Object.assign({}, defaultPrintConfig_(), data.printConfig))));
+    }
     if (Array.isArray(data.registerComputed)) {
       PropertiesService.getScriptProperties().setProperty(REGISTER_PROP,
         JSON.stringify(data.registerComputed.filter(k => REGISTER_COMPUTED.some(c => c.key === k))));
@@ -1011,4 +1022,96 @@ function importMasterConfig(token, data) {
   } finally {
     lock.releaseLock();
   }
+}
+
+/* =========================================================================
+ * BFM print-out setup (Master Configuration ▸ Print Setup)
+ * ========================================================================= */
+const PRINT_CONFIG_PROP = 'PRINT_CONFIG_V1';
+
+function defaultPrintConfig_() {
+  return {
+    orgName: 'SRM University AP - Amaravati',
+    orgAddress: 'Neerukonda Village, Mangalagiri Mandal, Guntur Dist - 522502',
+    title: 'Bill Forwarding Memo',
+    numberLabel: 'BFM Number:', numberMode: 'memo_bfm', dateLabel: 'Date:', dateFormat: 'DD-MM-YYYY',
+    columns: [
+      { label: 'S.No', source: 'sno', width: 10, show: true },
+      { label: 'PO / WO Number', source: 'PUR_MEMO_HEADER.poNo', width: 22, show: true },
+      { label: 'PO/WO Date', source: 'PUR_MEMO_HEADER.poDate', width: 18, show: true },
+      { label: 'PO/WO Value', source: 'PUR_MEMO_HEADER.cf_po_value', width: 20, show: true },
+      { label: 'Invoice/PI Number', source: 'PUR_LINE_ITEMS.invoiceNo', width: 20, show: true },
+      { label: 'Invoice/PI Date', source: 'PUR_LINE_ITEMS.invoiceDate', width: 18, show: true },
+      { label: 'Supplier Name', source: 'PUR_MEMO_HEADER.supplierName', width: 24, show: true },
+      { label: 'PO/ WO Description', source: 'PUR_MEMO_HEADER.cf_po_description', width: 36, show: true },
+      { label: 'Gross Total', source: 'PUR_LINE_ITEMS.grossTotal', width: 22, show: true }
+    ],
+    advanceLabel: 'Advance Adjusted Amount', showAdvance: true,
+    netLabel: 'Net Payable (Recommended)',
+    wordsLabel: 'Rupees:', showWords: true,
+    lines: [
+      { label: 'Nature of Order:', source: 'PUR_MEMO_HEADER.cf_nature_of_order', show: true },
+      { label: 'Payment Type:', source: 'PUR_MEMO_HEADER.cf_payment_type', show: true },
+      { label: 'Category:', source: 'PUR_MEMO_HEADER.category', show: true }
+    ],
+    pairLine: { show: true, label1: 'School/Unit:', source1: 'PUR_MEMO_HEADER.school', label2: 'Budget Dept:', source2: 'PUR_MEMO_HEADER.budgetDept' },
+    remarks: { show: true, label: 'Remarks (Purchase):', source: 'PUR_MEMO_HEADER.purchaseRemarks' },
+    signatures: [
+      { title: 'Prepared By', bottom: 'Signature', showName: true },
+      { title: 'Verified By', bottom: 'Signature', showName: false },
+      { title: 'Approved by', bottom: 'Head Procurement', showName: false }
+    ],
+    footer: '',
+    fontSize: 10
+  };
+}
+
+function readPrintConfig_() {
+  const raw = PropertiesService.getScriptProperties().getProperty(PRINT_CONFIG_PROP);
+  const def = defaultPrintConfig_();
+  if (!raw) return def;
+  try { return sanitizePrintConfig_(Object.assign({}, def, JSON.parse(raw))); } catch (e) { return def; }
+}
+
+function sanitizePrintConfig_(c) {
+  const def = defaultPrintConfig_();
+  const txt = (v, max) => String(v === undefined || v === null ? '' : v).replace(/[\u0000-\u001f]/g, ' ').slice(0, max || 200);
+  const src = v => /^(sno|memoNo|bfmNo|[A-Z_]+\.[A-Za-z0-9_]+)$/.test(String(v || '')) ? String(v) : '';
+  const out = {
+    orgName: txt(c.orgName, 150), orgAddress: txt(c.orgAddress, 250), title: txt(c.title, 120),
+    numberLabel: txt(c.numberLabel, 60), dateLabel: txt(c.dateLabel, 40),
+    numberMode: ['memo_bfm', 'memo', 'bfm'].indexOf(c.numberMode) !== -1 ? c.numberMode : def.numberMode,
+    dateFormat: ['DD-MM-YYYY', 'DD/MM/YYYY', 'YYYY-MM-DD', 'DD MMM YYYY'].indexOf(c.dateFormat) !== -1 ? c.dateFormat : def.dateFormat,
+    columns: (Array.isArray(c.columns) ? c.columns : def.columns).slice(0, 14).map(x => ({
+      label: txt(x.label, 60), source: src(x.source), width: Math.max(6, Math.min(80, Number(x.width) || 18)), show: x.show !== false
+    })).filter(x => x.source),
+    advanceLabel: txt(c.advanceLabel, 80), showAdvance: c.showAdvance !== false,
+    netLabel: txt(c.netLabel, 80), wordsLabel: txt(c.wordsLabel, 40), showWords: c.showWords !== false,
+    lines: (Array.isArray(c.lines) ? c.lines : def.lines).slice(0, 12).map(x => ({ label: txt(x.label, 80), source: src(x.source), show: x.show !== false })).filter(x => x.source),
+    pairLine: Object.assign({}, def.pairLine, c.pairLine || {}),
+    remarks: Object.assign({}, def.remarks, c.remarks || {}),
+    signatures: (Array.isArray(c.signatures) ? c.signatures : def.signatures).slice(0, 4).map(x => ({ title: txt(x.title, 60), bottom: txt(x.bottom, 60), showName: !!x.showName })),
+    footer: txt(c.footer, 300),
+    fontSize: Math.max(7, Math.min(13, Number(c.fontSize) || 10))
+  };
+  ['label1', 'label2'].forEach(k => { out.pairLine[k] = txt(out.pairLine[k], 60); });
+  ['source1', 'source2'].forEach(k => { out.pairLine[k] = src(out.pairLine[k]); });
+  out.pairLine.show = out.pairLine.show !== false;
+  out.remarks = { show: out.remarks.show !== false, label: txt(out.remarks.label, 60), source: src(out.remarks.source) };
+  if (!out.columns.some(x => x.show)) throw new Error('Keep at least one column in the invoice table.');
+  return out;
+}
+
+function getPrintConfig(token) {
+  requireUser_(token);
+  return { config: readPrintConfig_(), defaults: defaultPrintConfig_() };
+}
+
+function savePrintConfig(token, cfg) {
+  const user = requirePermission_(token, 'ADMIN_ATTRIBUTES');
+  const clean = cfg && cfg.reset ? defaultPrintConfig_() : sanitizePrintConfig_(Object.assign({}, defaultPrintConfig_(), cfg || {}));
+  PropertiesService.getScriptProperties().setProperty(PRINT_CONFIG_PROP, JSON.stringify(clean));
+  invalidateConfigCache_();
+  audit_(user.email, 'PRINT_SETUP_UPDATED', 'BFM print-out', cfg && cfg.reset ? 'Reset to the default format' : clean.columns.length + ' columns, ' + clean.lines.length + ' detail lines');
+  return { success: true, config: clean };
 }
